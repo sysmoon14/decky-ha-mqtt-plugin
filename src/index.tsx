@@ -26,6 +26,7 @@ interface Settings {
   mqtt_username: string;
   mqtt_password: string;
   mqtt_use_tls: boolean;
+  mqtt_ca_cert: string;
   mqtt_base_topic: string;
   publish_interval: number;
   ha_discovery: boolean;
@@ -223,7 +224,12 @@ function Content() {
           <TextField
             label="Port"
             value={String(settings.mqtt_port)}
-            onChange={(e) => updateSetting("mqtt_port", Number(e.target.value) || 1883)}
+            onChange={(e) =>
+              updateSetting(
+                "mqtt_port",
+                Number(e.target.value) || (settings.mqtt_use_tls ? 8883 : 1883)
+              )
+            }
           />
         </PanelSectionRow>
         <PanelSectionRow>
@@ -245,9 +251,24 @@ function Content() {
           <ToggleField
             label="Use TLS"
             checked={settings.mqtt_use_tls}
-            onChange={(value) => updateSetting("mqtt_use_tls", value)}
+            onChange={(value) => {
+              updateSetting("mqtt_use_tls", value);
+              // Follow the standard plain/TLS ports, but leave custom ports alone.
+              if (value && settings.mqtt_port === 1883) updateSetting("mqtt_port", 8883);
+              if (!value && settings.mqtt_port === 8883) updateSetting("mqtt_port", 1883);
+            }}
           />
         </PanelSectionRow>
+        {settings.mqtt_use_tls && (
+          <PanelSectionRow>
+            <TextField
+              label="CA certificate (optional)"
+              description="Path to a PEM file, e.g. for a broker with a self-signed certificate. Leave empty to use the system certificates."
+              value={settings.mqtt_ca_cert ?? ""}
+              onChange={(e) => updateSetting("mqtt_ca_cert", e.target.value)}
+            />
+          </PanelSectionRow>
+        )}
         <PanelSectionRow>
           <ButtonItem layout="below" onClick={handleSave} disabled={saving}>
             {saving ? "Saving…" : "Save & Connect"}

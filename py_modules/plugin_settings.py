@@ -11,6 +11,7 @@ DEFAULTS = {
     "mqtt_username": "",
     "mqtt_password": "",
     "mqtt_use_tls": False,
+    "mqtt_ca_cert": "",
     "mqtt_base_topic": "decky/steamdeck",
     "publish_interval": 15,
     "ha_discovery": True,

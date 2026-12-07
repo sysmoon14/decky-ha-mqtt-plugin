@@ -1,10 +1,14 @@
 import asyncio
 import json
+import os
 import re
+import sys
 
 import paho.mqtt.client as mqtt
 
 import decky
+
+import ca_certs
 
 ONLINE = "online"
 OFFLINE = "offline"
@@ -12,6 +16,18 @@ OFFLINE = "offline"
 
 def _sanitize(text: str) -> str:
     return re.sub(r"[^a-zA-Z0-9_-]", "_", text or "")
+
+
+def _ca_file(settings: dict):
+    """CA bundle to verify the broker against: the user's own file if set
+    (e.g. for a broker with a self-signed certificate), else the system one."""
+    custom = (settings.get("mqtt_ca_cert") or "").strip()
+    if custom:
+        # The plugin may run with a different HOME than the desktop user.
+        if custom == "~" or custom.startswith("~/"):
+            custom = os.path.join(decky.DECKY_USER_HOME, custom[2:])
+        return custom
+    return ca_certs.system_ca_bundle()
 
 
 class MqttManager:
@@ -64,15 +80,25 @@ class MqttManager:
         if username:
             client.username_pw_set(username, password or None)
         if self._settings.get("mqtt_use_tls"):
-            client.tls_set()
+            # Plain tls_set() relies on Python's default CA lookup, which
+            # finds nothing under Decky's bundled Python (see ca_certs), so
+            # every broker certificate would fail verification.
+            try:
+                client.tls_set(ca_certs=_ca_file(self._settings))
+            except Exception as exc:
+                decky.logger.exception("Failed to set up MQTT TLS")
+                self._last_error = f"TLS setup failed: {exc}"
+                return
 
         client.will_set(self.topic("availability"), OFFLINE, qos=1, retain=True)
         client.on_connect = self._on_connect
         client.on_disconnect = self._on_disconnect
+        client.on_connect_fail = self._on_connect_fail
         client.on_message = self._on_message
 
         self._client = client
-        port = int(self._settings.get("mqtt_port") or 1883)
+        default_port = 8883 if self._settings.get("mqtt_use_tls") else 1883
+        port = int(self._settings.get("mqtt_port") or default_port)
         try:
             # Short keepalive so the broker flags us offline quickly on suspend.
             client.connect_async(host, port, keepalive=10)
@@ -115,6 +141,17 @@ class MqttManager:
         # serving the previous session's retained values.
         for suffix, payload in dict(self._state).items():
             client.publish(self.topic(suffix), payload, qos=0, retain=True)
+
+    def _on_connect_fail(self, client, userdata):
+        # paho calls this from inside its `except` block while (re)connecting,
+        # so the exception that made the attempt fail is still current here.
+        # Surface it (refused, unknown host, TLS verification failed, ...)
+        # instead of leaving the panel on a bare "Disconnected".
+        exc = sys.exc_info()[1]
+        error = f"Connection failed: {exc}" if exc else "Connection failed"
+        if error != self._last_error:
+            decky.logger.warning(f"MQTT {error}")
+        self._last_error = error
 
     def _on_disconnect(self, client, userdata, rc):
         self._connected = False
