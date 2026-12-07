@@ -38,6 +38,19 @@ class Plugin:
         self.ext_volume = ExternalVolumeServer(self._handle_volume_button)
         self._volume_button_last = {}
 
+        # Repair installs hit by an earlier Save & Connect bug: the panel sent
+        # back a stale volume_buttons_enabled=False, switching the flag off
+        # while the WirePlumber fragment stayed in place. On the next boot the
+        # socket never started, so Steam showed +/- buttons wired to nothing
+        # (no working volume at all). The fragment is only ever written when
+        # the user enables the feature, so treat its presence as their intent.
+        if not self.settings.get("volume_buttons_enabled") and external_volume.conf_exists():
+            decky.logger.warning(
+                "Volume-button config present but setting was off; re-enabling to match"
+            )
+            plugin_settings.save({"volume_buttons_enabled": True})
+            self.settings["volume_buttons_enabled"] = True
+
         # Do this before anything else in startup: Steam only checks once,
         # at Gamescope session start, whether the HDMI output supports
         # external volume control. If our varlink socket/config aren't up
@@ -200,6 +213,13 @@ class Plugin:
         return self.settings
 
     async def save_settings(self, settings: dict) -> dict:
+        # volume_buttons_enabled is owned by volume_buttons_set(). The panel
+        # sends back the whole settings object it loaded when it opened, so
+        # accepting the flag here would overwrite a toggle made earlier in the
+        # same panel visit with that stale copy.
+        settings = {
+            k: v for k, v in (settings or {}).items() if k != "volume_buttons_enabled"
+        }
         plugin_settings.save(settings)
         self.settings = plugin_settings.load()
         self.mqtt.connect(self.settings)
