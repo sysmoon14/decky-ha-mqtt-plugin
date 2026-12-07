@@ -35,6 +35,22 @@ class Plugin:
         self.loop = asyncio.get_event_loop()
         self.settings = plugin_settings.load()
 
+        # Create the MQTT manager before the first await below: the frontend
+        # can call set_running_app/set_streaming as soon as _main yields, and
+        # those need self.mqtt to exist. Constructing it doesn't connect.
+        self.mqtt = MqttManager(self.loop, self._handle_power_command)
+        self._running_app = {"appid": None, "name": ""}
+        # Start from a clean slate. Nothing can be running or streaming yet
+        # at boot; the frontend reports the real values (it re-reports the
+        # running app on load, then every change). Without this, a game or
+        # stream that was active when the machine went down stays "on" in the
+        # broker's retained state, and a stale streaming=ON also stops the
+        # TV sync blueprint from suspending the machine when the TV goes off.
+        # (If only the plugin reloads mid-stream, streaming reads OFF until
+        # the next Remote Play device change — the lesser evil.)
+        self.mqtt.publish_app(None, "")
+        self.mqtt.publish_streaming(False)
+
         self.ext_volume = ExternalVolumeServer(self._handle_volume_button)
         self._volume_button_last = {}
 
@@ -71,7 +87,6 @@ class Plugin:
             except Exception:
                 decky.logger.exception("Failed to start ExternalVolume server on boot")
 
-        self.mqtt = MqttManager(self.loop, self._handle_power_command)
         self.mqtt.has_battery = system_stats.has_battery()
         self.volume_monitor = AudioVolumeMonitor(self.loop, self._handle_volume_change)
         self.guide_button = GuideButtonMonitor(self.loop, self._handle_guide_button)
@@ -82,7 +97,6 @@ class Plugin:
         self.volume_monitor.start()
         self.guide_button.start()
 
-        self._running_app = {"appid": None, "name": ""}
         self._update_cache = None
 
         self._stats_task = self.loop.create_task(self._stats_loop())
@@ -165,7 +179,7 @@ class Plugin:
             await self.loop.run_in_executor(None, external_volume.restart_wireplumber)
         self.volume_monitor.kick()
         # Force a clean MQTT reconnect; on_connect republishes availability,
-        # discovery and retained state.
+        # discovery and the last known state (app, streaming, volume, ...).
         self.mqtt.connect(self.settings)
 
     async def _handle_volume_change(self, level: int, muted: bool):

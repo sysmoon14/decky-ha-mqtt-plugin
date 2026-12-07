@@ -25,6 +25,9 @@ class MqttManager:
         self._connected = False
         self._last_error = None
         self.has_battery = True
+        # Last value of every retained state topic (suffix -> payload), kept
+        # even while disconnected and replayed on every (re)connect.
+        self._state = {}
 
     # -- topic helpers --------------------------------------------------
     @property
@@ -106,6 +109,12 @@ class MqttManager:
         client.subscribe(self.topic("power/set"), qos=1)
         if self._settings.get("ha_discovery"):
             self._publish_discovery()
+        # Replay the last known state. Anything reported while we were
+        # offline (e.g. the running app at boot, before the broker was
+        # reachable) was only cached, and the broker would otherwise keep
+        # serving the previous session's retained values.
+        for suffix, payload in dict(self._state).items():
+            client.publish(self.topic(suffix), payload, qos=0, retain=True)
 
     def _on_disconnect(self, client, userdata, rc):
         self._connected = False
@@ -120,57 +129,67 @@ class MqttManager:
                 asyncio.run_coroutine_threadsafe(self._on_power_command(action), self._loop)
 
     # -- publishing ---------------------------------------------------------
+    def _connected_client(self):
+        # Take one reference: connect()/disconnect() can swap or clear
+        # self._client from another thread between a check and the publish.
+        client = self._client
+        if client is None or not self._connected:
+            return None
+        return client
+
+    def _publish_state(self, suffix: str, payload: str):
+        """Publish a retained state value and remember it for _on_connect.
+
+        The value is cached even while disconnected, so nothing reported in
+        the meantime is lost.
+        """
+        self._state[suffix] = payload
+        client = self._connected_client()
+        if client is not None:
+            client.publish(self.topic(suffix), payload, qos=0, retain=True)
+
+    def _publish_event(self, suffix: str, kind: str):
+        # Events are momentary, so they're neither retained nor replayed.
+        client = self._connected_client()
+        if client is not None:
+            client.publish(
+                self.topic(suffix), json.dumps({"event_type": kind}), qos=0, retain=False
+            )
+
     def publish_offline_now(self):
         """Mark as offline immediately (called right before suspend/shutdown)."""
-        if not self._connected:
+        client = self._connected_client()
+        if client is None:
             return
-        info = self._client.publish(self.topic("availability"), OFFLINE, qos=1, retain=True)
+        info = client.publish(self.topic("availability"), OFFLINE, qos=1, retain=True)
         try:
             info.wait_for_publish(timeout=3)
         except Exception:
             pass
+
     def publish_stats(self, stats: dict):
-        if not self._connected:
-            return
-        self._client.publish(self.topic("stats"), json.dumps(stats), qos=0, retain=True)
+        self._publish_state("stats", json.dumps(stats))
 
     def publish_volume(self, level: int, muted: bool):
-        if not self._connected:
-            return
-        self._client.publish(self.topic("volume/level"), str(level), qos=0, retain=True)
-        self._client.publish(self.topic("volume/muted"), "ON" if muted else "OFF", qos=0, retain=True)
+        self._publish_state("volume/level", str(level))
+        self._publish_state("volume/muted", "ON" if muted else "OFF")
 
     def publish_volume_button(self, kind: str):
         # kind: "volume_up" | "volume_down" | "mute_toggle"
-        if not self._connected:
-            return
-        self._client.publish(
-            self.topic("volume/button"), json.dumps({"event_type": kind}), qos=0, retain=False
-        )
+        self._publish_event("volume/button", kind)
 
     def publish_guide_button(self, kind: str):
         # kind: "press"
-        if not self._connected:
-            return
-        self._client.publish(
-            self.topic("guide_button"), json.dumps({"event_type": kind}), qos=0, retain=False
-        )
+        self._publish_event("guide_button", kind)
 
     def publish_streaming(self, active: bool):
-        if not self._connected:
-            return
-        self._client.publish(self.topic("streaming"), "ON" if active else "OFF", qos=0, retain=True)
+        self._publish_state("streaming", "ON" if active else "OFF")
 
     def publish_app(self, appid, name: str):
         # appid None / name "" means nothing is running.
-        if not self._connected:
-            return
-        payload = json.dumps({"appid": appid, "name": name or ""})
-        self._client.publish(self.topic("app"), payload, qos=0, retain=True)
+        self._publish_state("app", json.dumps({"appid": appid, "name": name or ""}))
 
     def publish_update(self, installed: str, latest: str, url: str = None):
-        if not self._connected:
-            return
         payload = {
             "installed_version": installed,
             "latest_version": latest,
@@ -178,7 +197,7 @@ class MqttManager:
         }
         if url:
             payload["release_url"] = url
-        self._client.publish(self.topic("update"), json.dumps(payload), qos=0, retain=True)
+        self._publish_state("update", json.dumps(payload))
 
     # -- Home Assistant MQTT discovery --------------------------------------
     def _discovery_topic(self, component: str, object_id: str) -> str:
