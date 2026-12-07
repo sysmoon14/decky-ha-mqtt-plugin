@@ -234,6 +234,7 @@ variables:
   opt_tv_off_steam_suspend: !input opt_tv_off_steam_suspend
   opt_streaming_tv_sync: !input opt_streaming_tv_sync
   steam_streaming_sensor: !input steam_streaming_sensor
+  tv_player: !input tv_player
 
 triggers:
   - trigger: state
@@ -433,11 +434,30 @@ actions:
                 attribute: source
                 state: !input tv_source
         sequence:
-          - action: media_player.volume_set
-            target:
-              entity_id: !input tv_player
-            data:
-              volume_level: 0
+          - if:
+              # Toggle the TV's own mute where its integration supports it
+              # (MediaPlayerEntityFeature.VOLUME_MUTE = 8), so a second press
+              # unmutes and the previous volume comes back.
+              - condition: template
+                value_template: >-
+                  {{ (state_attr(tv_player, 'supported_features') | int(0))
+                     | bitwise_and(8) > 0 }}
+            then:
+              - action: media_player.volume_mute
+                target:
+                  entity_id: !input tv_player
+                data:
+                  is_volume_muted: >-
+                    {{ not (state_attr(tv_player, 'is_volume_muted')
+                            | default(false, true)) }}
+            else:
+              # TVs that can't mute: fall back to volume 0 (press volume up
+              # to come back).
+              - action: media_player.volume_set
+                target:
+                  entity_id: !input tv_player
+                data:
+                  volume_level: 0
       - conditions:
           - condition: trigger
             id: guide_button
