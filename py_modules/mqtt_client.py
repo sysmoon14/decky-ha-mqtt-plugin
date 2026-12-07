@@ -162,6 +162,19 @@ class MqttManager:
     def _on_message(self, client, userdata, msg):
         if msg.topic == self.topic("power/set") and self._on_power_command:
             action = msg.payload.decode("utf-8", "ignore").strip().lower()
+            if msg.retain:
+                # The broker only sets the retain flag on delivery when it's
+                # replaying a stored message at subscribe time, i.e. a
+                # leftover from some earlier publish, not a press happening
+                # now. Acting on it would rerun the command on every
+                # (re)connect: a retained "reboot" means a boot loop. Ignore
+                # it and clear it from the broker so it doesn't come back.
+                if action:
+                    decky.logger.warning(
+                        f"Ignoring retained power command '{action}' and clearing it"
+                    )
+                    client.publish(self.topic("power/set"), "", qos=1, retain=True)
+                return
             if action in ("suspend", "shutdown", "reboot"):
                 asyncio.run_coroutine_threadsafe(self._on_power_command(action), self._loop)
 
