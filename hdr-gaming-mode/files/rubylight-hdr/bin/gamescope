@@ -1,0 +1,14 @@
+#!/bin/sh
+# Only Rubylight finds this one (drop-in hdr-screen.conf). Its private software screens run on a
+# patched gamescope that also hands out HDR10; anything else gets the system's gamescope.
+here=$(dirname "$(readlink -f "$0")")/..
+case " $* " in
+*" --backend headless "*) ;;
+*) exec /usr/bin/gamescope "$@" ;;
+esac
+[ -x "$here/gamescope-hdr" ] || exec /usr/bin/gamescope "$@"
+if [ "$SUNSHINE_CLIENT_HDR" = true ]; then
+	export DXVK_HDR=1 PROTON_ENABLE_HDR=1 GAMESCOPE_KEEP_HDR=1
+	exec "$here/gamescope-hdr" --hdr-enabled "$@"
+fi
+exec "$here/gamescope-hdr" "$@"

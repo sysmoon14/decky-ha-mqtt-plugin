@@ -1,0 +1,202 @@
+diff --git a/rust/host/stream/src/display_session/apply.rs b/rust/host/stream/src/display_session/apply.rs
+index b48180d..2092cba 100644
+--- a/rust/host/stream/src/display_session/apply.rs
++++ b/rust/host/stream/src/display_session/apply.rs
+@@ -106,6 +106,10 @@ pub fn prepare_stream(
+             launch.warnings.clone(),
+         );
+     }
++    #[cfg(target_os = "linux")]
++    if butterpollo_win_io::game_mode::active() {
++        game_mode_screen(stream);
++    }
+     if let Some(target) = configured_window(config)? {
+         configured_window_open(&target)?;
+         tracing::info!(target = %target, "streaming the configured window");
+@@ -144,6 +148,45 @@ pub fn prepare_stream(
+     }
+ }
+ 
++/// Gives Game Mode a virtual screen of the stream's size, and waits until it has it: the display
++/// is measured next. Where its Gamescope has none, the stream shows the display as before.
++#[cfg(target_os = "linux")]
++fn game_mode_screen(stream: &Negotiated) {
++    let refresh = stream.fps_millihz().div_ceil(1000).max(24);
++    let (width, height) = (stream.width, stream.height);
++    if !butterpollo_win_io::game_mode::take_stream_screen(width, height, refresh, stream.hdr) {
++        tracing::warn!("Game Mode did not take the request for a virtual screen");
++        return;
++    }
++    let until = std::time::Instant::now() + Duration::from_secs(3);
++    let there = || {
++        display::Topology::query().is_ok_and(|topology| {
++            topology.monitors().iter().any(|monitor| {
++                display::mode(&monitor.device_id)
++                    .is_ok_and(|mode| (mode.dmPelsWidth, mode.dmPelsHeight) == (width, height))
++            })
++        })
++    };
++    while !there() {
++        if std::time::Instant::now() >= until {
++            tracing::warn!(
++                width,
++                height,
++                "Game Mode keeps its own display for this stream"
++            );
++            return;
++        }
++        std::thread::sleep(Duration::from_millis(50));
++    }
++    tracing::info!(
++        width,
++        height,
++        refresh,
++        hdr = stream.hdr,
++        "Game Mode shows on a virtual screen"
++    );
++}
++
+ /// How long a launch waits before preparing its display again after Windows
+ /// refused the layout to this desktop.
+ const DESKTOP_REFUSED_RETRY: Duration = Duration::from_secs(2);
+diff --git a/rust/linux/desktop/src/game_mode.rs b/rust/linux/desktop/src/game_mode.rs
+index 2c8883f..eee43f2 100644
+--- a/rust/linux/desktop/src/game_mode.rs
++++ b/rust/linux/desktop/src/game_mode.rs
+@@ -317,6 +317,75 @@ pub fn point(at: [f64; 2], screen: [f64; 2]) -> [f64; 2] {
+     placed.map_or(at, |placed| placed.point(at, screen))
+ }
+ 
++/// The screen the last stream asked for, and how many captures hold it.
++static STREAM_SCREEN: Mutex<(Option<String>, u32)> = Mutex::new((None, 0));
++
++/// Sends Gamescope one `stream_screen` command. A Gamescope without it ignores that, and the
++/// stream shows the display as it is.
++fn stream_screen(argument: &str) -> bool {
++    let Some(name) = socket().and_then(|path| path.file_name().map(std::ffi::OsStr::to_owned))
++    else {
++        return false;
++    };
++    let started = std::process::Command::new("gamescopectl")
++        .args(["stream_screen", argument])
++        .env("GAMESCOPE_WAYLAND_DISPLAY", name)
++        .stdin(std::process::Stdio::null())
++        .stdout(std::process::Stdio::null())
++        .stderr(std::process::Stdio::null())
++        .spawn();
++    let Ok(mut child) = started else {
++        return false;
++    };
++    let until = Instant::now() + Duration::from_secs(2);
++    while Instant::now() < until {
++        match child.try_wait() {
++            Ok(Some(status)) => return status.success(),
++            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
++            Err(_) => break,
++        }
++    }
++    let _ = child.kill();
++    let _ = child.wait();
++    false
++}
++
++/// Moves the session to a virtual screen of the device's size. It goes back by itself when no
++/// capture follows.
++pub fn take_stream_screen(width: u32, height: u32, refresh: u32, hdr: bool) -> bool {
++    let hdr = if hdr { ":hdr" } else { "" };
++    let wanted = format!("{width}x{height}@{refresh}{hdr}");
++    let sent = stream_screen(&wanted);
++    STREAM_SCREEN
++        .lock()
++        .unwrap_or_else(PoisonError::into_inner)
++        .0 = Some(wanted);
++    sent
++}
++
++/// Keeps the virtual screen while a capture runs. The display comes back a little after the last
++/// one, so a short break in the stream does not switch it twice.
++pub struct StreamScreen(());
++impl StreamScreen {
++    pub fn hold() -> Self {
++        let mut held = STREAM_SCREEN.lock().unwrap_or_else(PoisonError::into_inner);
++        held.1 += 1;
++        if let Some(wanted) = &held.0 {
++            stream_screen(wanted);
++        }
++        Self(())
++    }
++}
++impl Drop for StreamScreen {
++    fn drop(&mut self) {
++        let mut held = STREAM_SCREEN.lock().unwrap_or_else(PoisonError::into_inner);
++        held.1 = held.1.saturating_sub(1);
++        if held.1 == 0 && held.0.is_some() {
++            stream_screen("release");
++        }
++    }
++}
++
+ /// Keeps the picture of a screen that stands still coming. Gamescope sends one only when the
+ /// window in front has drawn since the last one it sent, no matter to whom: a viewer who comes back
+ /// to a still menu would get none, and one who opens the quick access menu over it wouldn't see it.
+diff --git a/rust/linux/graphics/src/capture/picture.rs b/rust/linux/graphics/src/capture/picture.rs
+index f87190f..4339d40 100644
+--- a/rust/linux/graphics/src/capture/picture.rs
++++ b/rust/linux/graphics/src/capture/picture.rs
+@@ -485,6 +485,7 @@ pub fn capture_output_rgba(output: &str) -> Result<(u32, u32, Vec<u8>)> {
+                 still: game_mode
+                     .then(rubylight_linux_desktop::game_mode::Still::watch)
+                     .transpose()?,
++                _screen: None,
+                 curtain: None,
+             }
+         }
+diff --git a/rust/linux/graphics/src/capture/source.rs b/rust/linux/graphics/src/capture/source.rs
+index cd65b12..eb002ba 100644
+--- a/rust/linux/graphics/src/capture/source.rs
++++ b/rust/linux/graphics/src/capture/source.rs
+@@ -33,6 +33,8 @@ pub(super) enum Source {
+         /// Of the first picture. The stream follows a mode change by itself; the host does not.
+         size: Option<(u32, u32)>,
+         still: Option<desktop::game_mode::Still>,
++        /// Game Mode's virtual screen, where its Gamescope has one.
++        _screen: Option<desktop::game_mode::StreamScreen>,
+         curtain: Option<gamescope::Curtain>,
+     },
+ }
+@@ -79,6 +81,7 @@ impl Source {
+                 curtain: (game.stage.clone().map(gamescope::Curtain::new)).transpose()?,
+                 game: Some(game),
+                 still: None,
++                _screen: None,
+             });
+         }
+         anyhow::ensure!(!gamescope::reserved(), "A private game is using capture");
+@@ -89,9 +92,11 @@ impl Source {
+                 target.is_none(),
+                 "Game Mode shows one app at a time. Stream Desktop instead of a window."
+             );
++            let screen = desktop::game_mode::StreamScreen::hold();
+             let wanted = cast::Options {
+                 connection: Some(desktop::connect()?),
+                 refresh_mhz,
++                hdr: options.ten_bit,
+                 // As above: linear buffers only.
+                 modifiers: options.dmabuf.iter().map(|_| 0).collect(),
+                 ..Default::default()
+@@ -103,6 +108,7 @@ impl Source {
+                 size: None,
+                 game: None,
+                 still: Some(desktop::game_mode::Still::watch()?),
++                _screen: Some(screen),
+                 curtain: None,
+             });
+         }
+@@ -201,6 +207,7 @@ impl Source {
+                 share: share.filter(|_| options.dmabuf.is_some()),
+                 size: None,
+                 still: None,
++                _screen: None,
+                 curtain: None,
+             }),
+             Err(error @ cast::Error::Selection(_)) => Err(error.into()),

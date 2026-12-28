@@ -1,0 +1,201 @@
+diff --git a/src/Backends/HeadlessBackend.cpp b/src/Backends/HeadlessBackend.cpp
+index 8e45400..384e02e 100644
+--- a/src/Backends/HeadlessBackend.cpp
++++ b/src/Backends/HeadlessBackend.cpp
+@@ -1,4 +1,5 @@
+ #include "backend.h"
++#include "convar.h"
+ #include "rendervulkan.hpp"
+ #include "wlserver.hpp"
+ #include "refresh_rate.h"
+@@ -6,6 +7,8 @@
+ extern int g_nPreferredOutputWidth;
+ extern int g_nPreferredOutputHeight;
+ 
++extern gamescope::ConVar<bool> cv_hdr_enabled;
++
+ namespace gamescope
+ {
+     class CHeadlessConnector final : public CBaseBackendConnector
+@@ -13,6 +16,12 @@ namespace gamescope
+     public:
+         CHeadlessConnector()
+         {
++            // Nothing is attached: with --hdr-enabled whoever takes the PipeWire
++            // stream gets HDR10, so describe a plain HDR10 screen to the games.
++            m_HDRInfo.eOutputEncodingEOTF = EOTF_PQ;
++            m_HDRInfo.uMaxContentLightLevel = 1000;
++            m_HDRInfo.uMaxFrameAverageLuminance = 1000;
++            m_HDRInfo.uMinContentLightLevel = 0;
+         }
+         virtual ~CHeadlessConnector()
+         {
+@@ -28,11 +37,11 @@ namespace gamescope
+         }
+         virtual bool SupportsHDR() const override
+         {
+-            return false;
++            return cv_hdr_enabled;
+         }
+         virtual bool IsHDRActive() const override
+         {
+-            return false;
++            return cv_hdr_enabled;
+         }
+         virtual const BackendConnectorHDRInfo &GetHDRInfo() const override
+         {
+@@ -66,10 +75,10 @@ namespace gamescope
+             displaycolorimetry_t *displayColorimetry, EOTF *displayEOTF,
+             displaycolorimetry_t *outputEncodingColorimetry, EOTF *outputEncodingEOTF ) const override
+         {
+-			*displayColorimetry = displaycolorimetry_709;
++			*displayColorimetry = bHDR10 ? displaycolorimetry_2020 : displaycolorimetry_709;
+ 			*displayEOTF = EOTF_Gamma22;
+-			*outputEncodingColorimetry = displaycolorimetry_709;
+-			*outputEncodingEOTF = EOTF_Gamma22;
++			*outputEncodingColorimetry = *displayColorimetry;
++			*outputEncodingEOTF = bHDR10 ? EOTF_PQ : EOTF_Gamma22;
+         }
+ 
+         virtual const char *GetName() const override
+diff --git a/src/main.cpp b/src/main.cpp
+index 0db40f2..a16faf5 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -306,6 +306,7 @@ uint32_t g_nOutputWidth = 0;
+ uint32_t g_nOutputHeight = 0;
+ int g_nOutputRefresh = 0;
+ bool g_bOutputHDREnabled = false;
++extern gamescope::ConVar<bool> cv_hdr_enabled;
+ 
+ bool g_bFullscreen = false;
+ bool g_bForceRelativeMouse = false;
+@@ -791,7 +792,10 @@ int main(int argc, char **argv)
+ 				break;
+ 			case 0: // long options without a short option
+ 				opt_name = gamescope_options[opt_index].name;
+-				if (strcmp(opt_name, "help") == 0) {
++				if (strcmp(opt_name, "hdr-enabled") == 0 || strcmp(opt_name, "hdr-enable") == 0) {
++					// steamcompmgr reads it too, but only after PipeWire has named its formats.
++					cv_hdr_enabled = true;
++				} else if (strcmp(opt_name, "help") == 0) {
+ 					gamescope::PrintVersion();
+ 					fprintf(stderr, "%s", usage);
+ 					return 0;
+diff --git a/src/pipewire.cpp b/src/pipewire.cpp
+index 76b3ea8..5a599cc 100644
+--- a/src/pipewire.cpp
++++ b/src/pipewire.cpp
+@@ -10,6 +10,8 @@
+ #include <thread>
+ #include <vector>
+ 
++#include "backend.h"
++#include "convar.h"
+ #include "main.hpp"
+ #include "pipewire.hpp"
+ #include "log.hpp"
+@@ -94,6 +96,24 @@ static void calculate_capture_size()
+ 	s_nCaptureHeight = SPA_ROUND_UP_N(s_nCaptureHeight, kCaptureAlign);
+ }
+ 
++extern gamescope::ConVar<bool> cv_hdr_enabled;
++
++// SPA_VIDEO_TRANSFER_SMPTE2084. Older PipeWire headers do not name it.
++static constexpr uint32_t k_uSpaTransferPQ = 14;
++
++static bool is_pq_format(spa_video_format format) {
++	return format == SPA_VIDEO_FORMAT_xBGR_210LE;
++}
++
++// 10 bits only ever carry BT.2020 PQ here. Mandatory, so a consumer that does not
++// know about HDR never takes these pictures for SDR ones.
++static void add_pq_colorimetry(struct spa_pod_builder *builder) {
++	spa_pod_builder_prop(builder, SPA_FORMAT_VIDEO_transferFunction, SPA_POD_PROP_FLAG_MANDATORY);
++	spa_pod_builder_id(builder, k_uSpaTransferPQ);
++	spa_pod_builder_prop(builder, SPA_FORMAT_VIDEO_colorPrimaries, SPA_POD_PROP_FLAG_MANDATORY);
++	spa_pod_builder_id(builder, SPA_VIDEO_COLOR_PRIMARIES_BT2020);
++}
++
+ static void build_format_params(struct spa_pod_builder *builder, spa_video_format format, std::vector<const struct spa_pod *> &params) {
+ 	struct spa_rectangle size = SPA_RECTANGLE(s_nCaptureWidth, s_nCaptureHeight);
+ 	struct spa_rectangle min_requested_size = { 0, 0 };
+@@ -124,6 +144,8 @@ static void build_format_params(struct spa_pod_builder *builder, spa_video_forma
+ 							SPA_VIDEO_COLOR_RANGE_0_255),
+ 			0);
+ 	}
++	if (is_pq_format(format))
++		add_pq_colorimetry(builder);
+ 	spa_pod_builder_prop(builder, SPA_FORMAT_VIDEO_modifier, SPA_POD_PROP_FLAG_MANDATORY);
+ 	spa_pod_builder_push_choice(builder, &choice_frame, SPA_CHOICE_Enum, 0);
+ 	spa_pod_builder_long(builder, modifier); // default
+@@ -131,6 +153,10 @@ static void build_format_params(struct spa_pod_builder *builder, spa_video_forma
+ 	spa_pod_builder_pop(builder, &choice_frame);
+ 	params.push_back((const struct spa_pod *) spa_pod_builder_pop(builder, &obj_frame));
+ 
++	// HDR pictures are only shared as GPU buffers.
++	if (is_pq_format(format))
++		return;
++
+ 	spa_pod_builder_push_object(builder, &obj_frame, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat);
+ 	spa_pod_builder_add(builder,
+ 		SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
+@@ -164,6 +190,8 @@ static std::vector<const struct spa_pod *> build_format_params(struct spa_pod_bu
+ {
+ 	std::vector<const struct spa_pod *> params;
+ 
++	if (cv_hdr_enabled && GetBackend()->GetCurrentConnector() && GetBackend()->GetCurrentConnector()->SupportsHDR())
++		build_format_params(builder, SPA_VIDEO_FORMAT_xBGR_210LE, params);
+ 	build_format_params(builder, SPA_VIDEO_FORMAT_BGRx, params);
+ 	build_format_params(builder, SPA_VIDEO_FORMAT_NV12, params);
+ 
+@@ -450,6 +478,7 @@ uint32_t spa_format_to_drm(uint32_t spa_format)
+ 	switch (spa_format)
+ 	{
+ 		case SPA_VIDEO_FORMAT_NV12: return DRM_FORMAT_NV12;
++		case SPA_VIDEO_FORMAT_xBGR_210LE: return DRM_FORMAT_XBGR2101010;
+ 		default:
+ 		case SPA_VIDEO_FORMAT_BGR: return DRM_FORMAT_XRGB8888;
+ 	}
+diff --git a/src/steamcompmgr.cpp b/src/steamcompmgr.cpp
+index 95694f2..c19fb49 100644
+--- a/src/steamcompmgr.cpp
++++ b/src/steamcompmgr.cpp
+@@ -3099,9 +3099,11 @@ static void paint_pipewire()
+ 	if ( !s_pPipewireBuffer || !s_pPipewireBuffer->texture )
+ 		return;
+ 
++	const bool bPQ = s_pPipewireBuffer->video_info.format == SPA_VIDEO_FORMAT_xBGR_210LE;
++
+ 	struct FrameInfo_t frameInfo = {};
+ 	frameInfo.applyOutputColorMgmt = true;
+-	frameInfo.outputEncodingEOTF   = EOTF_Gamma22;
++	frameInfo.outputEncodingEOTF   = bPQ ? EOTF_PQ : EOTF_Gamma22;
+ 	frameInfo.allowVRR             = false;
+ 	frameInfo.bFadingOut           = false;
+ 
+@@ -3117,8 +3119,9 @@ static void paint_pipewire()
+ 	// Apply screenshot-style color management.
+ 	for ( uint32_t nInputEOTF = 0; nInputEOTF < EOTF_Count; nInputEOTF++ )
+ 	{
+-		frameInfo.lut3D[nInputEOTF]     = g_ScreenshotColorMgmtLuts[nInputEOTF].vk_lut3d;
+-		frameInfo.shaperLut[nInputEOTF] = g_ScreenshotColorMgmtLuts[nInputEOTF].vk_lut1d;
++		const auto &luts = bPQ ? g_ScreenshotColorMgmtLutsHDR : g_ScreenshotColorMgmtLuts;
++		frameInfo.lut3D[nInputEOTF]     = luts[nInputEOTF].vk_lut3d;
++		frameInfo.shaperLut[nInputEOTF] = luts[nInputEOTF].vk_lut1d;
+ 	}
+ 
+ 	const uint64_t ulFocusAppId = s_pPipewireBuffer->gamescope_info.focus_appid;
+@@ -8009,7 +8012,11 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
+ 	}
+ 	if ( ev->atom == ctx->atoms.gamescopeDisplayHDREnabled )
+ 	{
+-		cv_hdr_enabled = !!get_prop( ctx, ctx->root, ctx->atoms.gamescopeDisplayHDREnabled, 0 );
++		// A stream chose HDR when it started this. Steam's own display setting, made for
++		// another screen, must not take it away in the middle.
++		static const bool s_bKeepHDR = getenv( "GAMESCOPE_KEEP_HDR" ) != nullptr;
++		if ( !s_bKeepHDR )
++			cv_hdr_enabled = !!get_prop( ctx, ctx->root, ctx->atoms.gamescopeDisplayHDREnabled, 0 );
+ 		hasRepaint = true;
+ 	}
+ 	if ( ev->atom == ctx->atoms.gamescopeDebugForceHDR10Output )

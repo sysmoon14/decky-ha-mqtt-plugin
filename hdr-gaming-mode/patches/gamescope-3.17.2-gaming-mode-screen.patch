@@ -1,0 +1,561 @@
+diff --git a/src/Backends/DRMBackend.cpp b/src/Backends/DRMBackend.cpp
+index 1047707..bd57fdf 100644
+--- a/src/Backends/DRMBackend.cpp
++++ b/src/Backends/DRMBackend.cpp
+@@ -46,6 +46,10 @@
+ #include "modegen.hpp"
+ #include "rendervulkan.hpp"
+ #include "steamcompmgr.hpp"
++#include "stream_screen.hpp"
++#if HAVE_PIPEWIRE
++#include "pipewire.hpp"
++#endif
+ #include "vblankmanager.hpp"
+ #include "wlserver.hpp"
+ #include "refresh_rate.h"
+@@ -1419,15 +1423,16 @@ namespace gamescope
+ 		}
+ 		virtual bool SupportsHDR() const override
+ 		{
+-			return false;
++			const StreamScreen_t screen = stream_screen_get();
++			return screen.bOn && screen.bHDR;
+ 		}
+ 		virtual bool IsHDRActive() const override
+ 		{
+-			return false;
++			return SupportsHDR();
+ 		}
+ 		virtual const BackendConnectorHDRInfo &GetHDRInfo() const override
+ 		{
+-			return m_HDRInfo;
++			return SupportsHDR() ? m_StreamHDRInfo : m_HDRInfo;
+ 		}
+ 		virtual bool IsVRRActive() const override
+ 		{
+@@ -1457,10 +1462,11 @@ namespace gamescope
+ 			displaycolorimetry_t *displayColorimetry, EOTF *displayEOTF,
+ 			displaycolorimetry_t *outputEncodingColorimetry, EOTF *outputEncodingEOTF ) const override
+ 		{
+-			*displayColorimetry = displaycolorimetry_709;
++			const bool bPQ = bHDR10 && SupportsHDR();
++			*displayColorimetry = bPQ ? displaycolorimetry_2020 : displaycolorimetry_709;
+ 			*displayEOTF = EOTF_Gamma22;
+-			*outputEncodingColorimetry = displaycolorimetry_709;
+-			*outputEncodingEOTF = EOTF_Gamma22;
++			*outputEncodingColorimetry = *displayColorimetry;
++			*outputEncodingEOTF = bPQ ? EOTF_PQ : EOTF_Gamma22;
+ 		}
+ 
+ 		virtual const char *GetName() const override
+@@ -1483,17 +1489,74 @@ namespace gamescope
+ 
+ 		void RebuildModes()
+ 		{
+-			m_Modes = LoadModeListFile();
++			m_Modes.clear();
++			// The device's own mode is the only one while it watches.
++			if ( !stream_screen_get().bOn )
++				m_Modes = LoadModeListFile();
+ 			if ( m_Modes.empty() )
+ 				m_Modes.push_back( BackendMode{ (uint32_t)g_nOutputWidth, (uint32_t)g_nOutputHeight, (uint32_t)ConvertmHzToHz( g_nOutputRefresh ) } );
+ 		}
+ 
+ 	private:
+ 		BackendConnectorHDRInfo m_HDRInfo{};
++		BackendConnectorHDRInfo m_StreamHDRInfo{ .bExposeHDRSupport = true, .eOutputEncodingEOTF = EOTF_PQ,
++			.uMaxContentLightLevel = 1000, .uMaxFrameAverageLuminance = 1000, .uMinContentLightLevel = 0 };
+ 		std::vector<BackendMode> m_Modes;
+ 	};
+ }
+ 
++// Turns every output off. The virtual screen never commits to the card, so without this the
++// real display would keep showing its last picture, which burns in on an OLED.
++static bool drm_outputs_off( struct drm_t *drm )
++{
++	drmModeAtomicReq *req = drmModeAtomicAlloc();
++	if ( !req )
++		return false;
++	defer( drmModeAtomicFree( req ) );
++
++	for ( auto &iter : drm->connectors )
++	{
++		auto &props = iter.second.GetProperties();
++		if ( props.CRTC_ID->GetCurrentValue() != 0 )
++			props.CRTC_ID->SetPendingValue( req, 0, true );
++	}
++	for ( std::unique_ptr< gamescope::CDRMCRTC > &pCRTC : drm->crtcs )
++	{
++		if ( pCRTC->GetProperties().ACTIVE->GetCurrentValue() == 0 )
++			continue;
++		pCRTC->GetProperties().ACTIVE->SetPendingValue( req, 0, true );
++		pCRTC->GetProperties().MODE_ID->SetPendingValue( req, 0, true );
++	}
++	for ( std::unique_ptr< gamescope::CDRMPlane > &pPlane : drm->planes )
++	{
++		pPlane->GetProperties().FB_ID->SetPendingValue( req, 0, true );
++		pPlane->GetProperties().CRTC_ID->SetPendingValue( req, 0, true );
++	}
++
++	// Blocking, or a page flip still in flight makes this fail with EBUSY.
++	const bool bOk = drmModeAtomicCommit( drm->fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr ) == 0;
++	if ( !bOk )
++		drm_log.errorf_errno( "could not turn the display off" );
++
++	const auto settle = [bOk]( std::optional<gamescope::CDRMAtomicProperty> &oProperty )
++	{
++		if ( !oProperty )
++			return;
++		if ( bOk )
++			oProperty->OnCommit();
++		else
++			oProperty->Rollback();
++	};
++	for ( auto &iter : drm->connectors )
++		for ( std::optional<gamescope::CDRMAtomicProperty> &oProperty : iter.second.GetProperties() )
++			settle( oProperty );
++	for ( std::unique_ptr< gamescope::CDRMCRTC > &pCRTC : drm->crtcs )
++		pCRTC->ForEachProperty( settle );
++	for ( std::unique_ptr< gamescope::CDRMPlane > &pPlane : drm->planes )
++		pPlane->ForEachProperty( settle );
++	return bOk;
++}
++
+ static gamescope::CDRMHeadlessConnector s_HeadlessConnector;
+ 
+ static GamescopeBroadcastRGBMode_t s_ExternalBroadcastRGBMode = GAMESCOPE_BROADCAST_RGB_MODE_AUTOMATIC;
+@@ -1525,6 +1588,19 @@ static bool setup_best_connector(struct drm_t *drm, bool force, bool initial)
+ 		}
+ 	}
+ 
++	// A stream has the session: nothing that is plugged in may take it back.
++	if ( stream_screen_get().bOn )
++	{
++		best = nullptr;
++		if ( drm->pConnector )
++		{
++			// Without the display off the picture would stay on it, so rather keep it.
++			if ( !drm_outputs_off( drm ) )
++				return true;
++			force = true;
++		}
++	}
++
+ 	if ( best && best == drm->pConnector )
+ 	{
+ 		// If the device's EDID changed from user us, force a mode-change
+@@ -4818,6 +4894,13 @@ static void drm_unset_mode( struct drm_t *drm, bool force )
+ 	else if ( bLastMode )
+ 		g_nOutputRefresh = gamescope::ConvertHztomHz( mode_info.refresh );
+ 
++	if ( const StreamScreen_t screen = stream_screen_get(); screen.bOn )
++	{
++		g_nOutputWidth = screen.uWidth;
++		g_nOutputHeight = screen.uHeight;
++		g_nOutputRefresh = gamescope::ConvertHztomHz( screen.uRefresh );
++	}
++
+ 	if (g_nOutputHeight == 0)
+ 		g_nOutputHeight = 720;
+ 	if (g_nOutputWidth == 0)
+@@ -5477,6 +5560,13 @@ namespace gamescope
+ 
+ 		virtual bool PollState() override
+ 		{
++#if HAVE_PIPEWIRE
++			const bool bWatched = pipewire_is_streaming();
++#else
++			const bool bWatched = false;
++#endif
++			if ( stream_screen_expired( bWatched ) )
++				DirtyState( true, true );
+ 			return drm_poll_state( &g_DRM );
+ 		}
+ 
+diff --git a/src/Backends/HeadlessBackend.cpp b/src/Backends/HeadlessBackend.cpp
+index 8e45400..384e02e 100644
+--- a/src/Backends/HeadlessBackend.cpp
++++ b/src/Backends/HeadlessBackend.cpp
+@@ -1,4 +1,5 @@
+ #include "backend.h"
++#include "convar.h"
+ #include "rendervulkan.hpp"
+ #include "wlserver.hpp"
+ #include "refresh_rate.h"
+@@ -6,6 +7,8 @@
+ extern int g_nPreferredOutputWidth;
+ extern int g_nPreferredOutputHeight;
+ 
++extern gamescope::ConVar<bool> cv_hdr_enabled;
++
+ namespace gamescope
+ {
+     class CHeadlessConnector final : public CBaseBackendConnector
+@@ -13,6 +16,12 @@ namespace gamescope
+     public:
+         CHeadlessConnector()
+         {
++            // Nothing is attached: with --hdr-enabled whoever takes the PipeWire
++            // stream gets HDR10, so describe a plain HDR10 screen to the games.
++            m_HDRInfo.eOutputEncodingEOTF = EOTF_PQ;
++            m_HDRInfo.uMaxContentLightLevel = 1000;
++            m_HDRInfo.uMaxFrameAverageLuminance = 1000;
++            m_HDRInfo.uMinContentLightLevel = 0;
+         }
+         virtual ~CHeadlessConnector()
+         {
+@@ -28,11 +37,11 @@ namespace gamescope
+         }
+         virtual bool SupportsHDR() const override
+         {
+-            return false;
++            return cv_hdr_enabled;
+         }
+         virtual bool IsHDRActive() const override
+         {
+-            return false;
++            return cv_hdr_enabled;
+         }
+         virtual const BackendConnectorHDRInfo &GetHDRInfo() const override
+         {
+@@ -66,10 +75,10 @@ namespace gamescope
+             displaycolorimetry_t *displayColorimetry, EOTF *displayEOTF,
+             displaycolorimetry_t *outputEncodingColorimetry, EOTF *outputEncodingEOTF ) const override
+         {
+-			*displayColorimetry = displaycolorimetry_709;
++			*displayColorimetry = bHDR10 ? displaycolorimetry_2020 : displaycolorimetry_709;
+ 			*displayEOTF = EOTF_Gamma22;
+-			*outputEncodingColorimetry = displaycolorimetry_709;
+-			*outputEncodingEOTF = EOTF_Gamma22;
++			*outputEncodingColorimetry = *displayColorimetry;
++			*outputEncodingEOTF = bHDR10 ? EOTF_PQ : EOTF_Gamma22;
+         }
+ 
+         virtual const char *GetName() const override
+diff --git a/src/main.cpp b/src/main.cpp
+index 0db40f2..a16faf5 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -306,6 +306,7 @@ uint32_t g_nOutputWidth = 0;
+ uint32_t g_nOutputHeight = 0;
+ int g_nOutputRefresh = 0;
+ bool g_bOutputHDREnabled = false;
++extern gamescope::ConVar<bool> cv_hdr_enabled;
+ 
+ bool g_bFullscreen = false;
+ bool g_bForceRelativeMouse = false;
+@@ -791,7 +792,10 @@ int main(int argc, char **argv)
+ 				break;
+ 			case 0: // long options without a short option
+ 				opt_name = gamescope_options[opt_index].name;
+-				if (strcmp(opt_name, "help") == 0) {
++				if (strcmp(opt_name, "hdr-enabled") == 0 || strcmp(opt_name, "hdr-enable") == 0) {
++					// steamcompmgr reads it too, but only after PipeWire has named its formats.
++					cv_hdr_enabled = true;
++				} else if (strcmp(opt_name, "help") == 0) {
+ 					gamescope::PrintVersion();
+ 					fprintf(stderr, "%s", usage);
+ 					return 0;
+diff --git a/src/meson.build b/src/meson.build
+index 00c7453..907e4d6 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -117,6 +117,7 @@ src = [
+   'Script/Script.cpp',
+   'BufferMemo.cpp',
+   'steamcompmgr.cpp',
++  'stream_screen.cpp',
+   'convar.cpp',
+   'convar_script.cpp',
+   'commit.cpp',
+diff --git a/src/pipewire.cpp b/src/pipewire.cpp
+index 76b3ea8..3185179 100644
+--- a/src/pipewire.cpp
++++ b/src/pipewire.cpp
+@@ -10,8 +10,11 @@
+ #include <thread>
+ #include <vector>
+ 
++#include "backend.h"
++#include "convar.h"
+ #include "main.hpp"
+ #include "pipewire.hpp"
++#include "stream_screen.hpp"
+ #include "log.hpp"
+ 
+ #include <spa/debug/format.h>
+@@ -94,6 +97,33 @@ static void calculate_capture_size()
+ 	s_nCaptureHeight = SPA_ROUND_UP_N(s_nCaptureHeight, kCaptureAlign);
+ }
+ 
++extern gamescope::ConVar<bool> cv_hdr_enabled;
++
++// SPA_VIDEO_TRANSFER_SMPTE2084. Older PipeWire headers do not name it.
++static constexpr uint32_t k_uSpaTransferPQ = 14;
++
++static bool is_pq_format(spa_video_format format) {
++	return format == SPA_VIDEO_FORMAT_xBGR_210LE;
++}
++
++// The real display's gamut and brightness are not the stream's, so only virtual screens offer it.
++static bool s_bOfferedPQ = false;
++static bool wants_pq() {
++	gamescope::IBackendConnector *pConnector = GetBackend()->GetCurrentConnector();
++	if (!pConnector || !pConnector->SupportsHDR())
++		return false;
++	return stream_screen_get().bHDR || (cv_hdr_enabled && !GetBackend()->IsSessionBased());
++}
++
++// 10 bits only ever carry BT.2020 PQ here. Mandatory, so a consumer that does not
++// know about HDR never takes these pictures for SDR ones.
++static void add_pq_colorimetry(struct spa_pod_builder *builder) {
++	spa_pod_builder_prop(builder, SPA_FORMAT_VIDEO_transferFunction, SPA_POD_PROP_FLAG_MANDATORY);
++	spa_pod_builder_id(builder, k_uSpaTransferPQ);
++	spa_pod_builder_prop(builder, SPA_FORMAT_VIDEO_colorPrimaries, SPA_POD_PROP_FLAG_MANDATORY);
++	spa_pod_builder_id(builder, SPA_VIDEO_COLOR_PRIMARIES_BT2020);
++}
++
+ static void build_format_params(struct spa_pod_builder *builder, spa_video_format format, std::vector<const struct spa_pod *> &params) {
+ 	struct spa_rectangle size = SPA_RECTANGLE(s_nCaptureWidth, s_nCaptureHeight);
+ 	struct spa_rectangle min_requested_size = { 0, 0 };
+@@ -124,6 +154,8 @@ static void build_format_params(struct spa_pod_builder *builder, spa_video_forma
+ 							SPA_VIDEO_COLOR_RANGE_0_255),
+ 			0);
+ 	}
++	if (is_pq_format(format))
++		add_pq_colorimetry(builder);
+ 	spa_pod_builder_prop(builder, SPA_FORMAT_VIDEO_modifier, SPA_POD_PROP_FLAG_MANDATORY);
+ 	spa_pod_builder_push_choice(builder, &choice_frame, SPA_CHOICE_Enum, 0);
+ 	spa_pod_builder_long(builder, modifier); // default
+@@ -131,6 +163,10 @@ static void build_format_params(struct spa_pod_builder *builder, spa_video_forma
+ 	spa_pod_builder_pop(builder, &choice_frame);
+ 	params.push_back((const struct spa_pod *) spa_pod_builder_pop(builder, &obj_frame));
+ 
++	// HDR pictures are only shared as GPU buffers.
++	if (is_pq_format(format))
++		return;
++
+ 	spa_pod_builder_push_object(builder, &obj_frame, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat);
+ 	spa_pod_builder_add(builder,
+ 		SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
+@@ -164,6 +200,9 @@ static std::vector<const struct spa_pod *> build_format_params(struct spa_pod_bu
+ {
+ 	std::vector<const struct spa_pod *> params;
+ 
++	s_bOfferedPQ = wants_pq();
++	if (s_bOfferedPQ)
++		build_format_params(builder, SPA_VIDEO_FORMAT_xBGR_210LE, params);
+ 	build_format_params(builder, SPA_VIDEO_FORMAT_BGRx, params);
+ 	build_format_params(builder, SPA_VIDEO_FORMAT_NV12, params);
+ 
+@@ -285,7 +324,7 @@ static void dispatch_nudge(struct pipewire_state *state, int fd)
+ 		s_nOutputHeight = g_nOutputHeight;
+ 		calculate_capture_size();
+ 	}
+-	if (s_nCaptureWidth != state->video_info.size.width || s_nCaptureHeight != state->video_info.size.height) {
++	if (s_nCaptureWidth != state->video_info.size.width || s_nCaptureHeight != state->video_info.size.height || s_bOfferedPQ != wants_pq()) {
+ 		pwr_log.debugf("renegotiating stream params (size: %dx%d)", s_nCaptureWidth, s_nCaptureHeight);
+ 
+ 		uint8_t buf[4096];
+@@ -450,6 +489,7 @@ uint32_t spa_format_to_drm(uint32_t spa_format)
+ 	switch (spa_format)
+ 	{
+ 		case SPA_VIDEO_FORMAT_NV12: return DRM_FORMAT_NV12;
++		case SPA_VIDEO_FORMAT_xBGR_210LE: return DRM_FORMAT_XBGR2101010;
+ 		default:
+ 		case SPA_VIDEO_FORMAT_BGR: return DRM_FORMAT_XRGB8888;
+ 	}
+diff --git a/src/steamcompmgr.cpp b/src/steamcompmgr.cpp
+index 95694f2..4ab0d24 100644
+--- a/src/steamcompmgr.cpp
++++ b/src/steamcompmgr.cpp
+@@ -83,6 +83,7 @@
+ #include "wlserver.hpp"
+ #include "rendervulkan.hpp"
+ #include "steamcompmgr.hpp"
++#include "stream_screen.hpp"
+ #include "focus_placement.h"
+ #include "mangoapp_config.h"
+ #include "vblankmanager.hpp"
+@@ -3099,9 +3100,11 @@ static void paint_pipewire()
+ 	if ( !s_pPipewireBuffer || !s_pPipewireBuffer->texture )
+ 		return;
+ 
++	const bool bPQ = s_pPipewireBuffer->video_info.format == SPA_VIDEO_FORMAT_xBGR_210LE;
++
+ 	struct FrameInfo_t frameInfo = {};
+ 	frameInfo.applyOutputColorMgmt = true;
+-	frameInfo.outputEncodingEOTF   = EOTF_Gamma22;
++	frameInfo.outputEncodingEOTF   = bPQ ? EOTF_PQ : EOTF_Gamma22;
+ 	frameInfo.allowVRR             = false;
+ 	frameInfo.bFadingOut           = false;
+ 
+@@ -3117,8 +3120,9 @@ static void paint_pipewire()
+ 	// Apply screenshot-style color management.
+ 	for ( uint32_t nInputEOTF = 0; nInputEOTF < EOTF_Count; nInputEOTF++ )
+ 	{
+-		frameInfo.lut3D[nInputEOTF]     = g_ScreenshotColorMgmtLuts[nInputEOTF].vk_lut3d;
+-		frameInfo.shaperLut[nInputEOTF] = g_ScreenshotColorMgmtLuts[nInputEOTF].vk_lut1d;
++		const auto &luts = bPQ ? g_ScreenshotColorMgmtLutsHDR : g_ScreenshotColorMgmtLuts;
++		frameInfo.lut3D[nInputEOTF]     = luts[nInputEOTF].vk_lut3d;
++		frameInfo.shaperLut[nInputEOTF] = luts[nInputEOTF].vk_lut1d;
+ 	}
+ 
+ 	const uint64_t ulFocusAppId = s_pPipewireBuffer->gamescope_info.focus_appid;
+@@ -7890,6 +7894,25 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
+ 				height = std::min<int>(height, currentOutputHeight);
+ 			}
+ 
++			// Steam asks for 1920x1080 on a display it does not know. A stream's screen keeps the device's
++			// size: always for Steam itself, and for games when they get that same default.
++			if ( const StreamScreen_t screen = stream_screen_get(); screen.bOn )
++			{
++				static int s_nDefaultWidth = 1920, s_nDefaultHeight = 1080;
++				const int nAskedWidth = xwayland_mode_ctl[ 1 ], nAskedHeight = xwayland_mode_ctl[ 2 ];
++				if ( server_idx == 0 )
++				{
++					s_nDefaultWidth = nAskedWidth;
++					s_nDefaultHeight = nAskedHeight;
++				}
++				if ( server_idx == 0 || ( nAskedWidth == s_nDefaultWidth && nAskedHeight == s_nDefaultHeight ) )
++				{
++					width = screen.uWidth;
++					height = screen.uHeight;
++				}
++				xwm_log.infof( "stream_screen: size %dx%d asked for server #%zu, using %dx%d", nAskedWidth, nAskedHeight, server_idx, width, height );
++			}
++
+ 			gamescope_xwayland_server_t *server = wlserver_get_xwayland_server( server_idx );
+ 			if ( server )
+ 			{
+@@ -8009,7 +8032,11 @@ handle_property_notify(xwayland_ctx_t *ctx, XPropertyEvent *ev)
+ 	}
+ 	if ( ev->atom == ctx->atoms.gamescopeDisplayHDREnabled )
+ 	{
+-		cv_hdr_enabled = !!get_prop( ctx, ctx->root, ctx->atoms.gamescopeDisplayHDREnabled, 0 );
++		// A stream chose HDR when it started this. Steam's own display setting, made for
++		// another screen, must not take it away in the middle.
++		static const bool s_bKeepHDR = getenv( "GAMESCOPE_KEEP_HDR" ) != nullptr;
++		if ( !s_bKeepHDR )
++			cv_hdr_enabled = !!get_prop( ctx, ctx->root, ctx->atoms.gamescopeDisplayHDREnabled, 0 );
+ 		hasRepaint = true;
+ 	}
+ 	if ( ev->atom == ctx->atoms.gamescopeDebugForceHDR10Output )
+@@ -11183,7 +11210,7 @@ steamcompmgr_main(int argc, char **argv)
+ 
+ 		// Capability is advertised to clients regardless of the live "active"
+ 		// state below, so games can request HDR while the panel is idling in SDR.
+-		const bool bOutputHDRCapable = (g_bSupportsHDR_CachedValue || g_bForceHDR10OutputDebug) && cv_hdr_enabled;
++		const bool bOutputHDRCapable = (g_bSupportsHDR_CachedValue || g_bForceHDR10OutputDebug) && ( cv_hdr_enabled || stream_screen_get().bHDR );
+ 
+ 		{
+ 			gamescope::IBackendConnector *pConn = GetBackend()->GetCurrentConnector();
+diff --git a/src/stream_screen.cpp b/src/stream_screen.cpp
+new file mode 100644
+index 0000000..774d827
+--- /dev/null
++++ b/src/stream_screen.cpp
+@@ -0,0 +1,79 @@
++#include "stream_screen.hpp"
++
++#include <cstdio>
++#include <string>
++#include "backend.h"
++#include "convar.h"
++#include "log.hpp"
++#include "main.hpp"
++#include "steamcompmgr.hpp"
++#include "Utils/Defer.h"
++
++static LogScope ss_log( "stream_screen" );
++static constexpr uint64_t k_ulGrace = 20'000'000'000ul;
++
++// on:1 hdr:1 refresh:14 height:16 width:16. One word, as commands come on the Wayland thread.
++static std::atomic<uint64_t> s_ulScreen = 0;
++static std::atomic<bool> s_bReleased = false;
++static std::atomic<uint64_t> s_ulLastWanted = 0;
++
++StreamScreen_t stream_screen_get()
++{
++	const uint64_t ul = s_ulScreen;
++	return { .bOn = !!( ul >> 63 ), .bHDR = !!( ( ul >> 62 ) & 1 ), .uWidth = uint32_t( ul & 0xffff ),
++		.uHeight = uint32_t( ( ul >> 16 ) & 0xffff ), .uRefresh = uint32_t( ( ul >> 32 ) & 0x3fff ) };
++}
++
++bool stream_screen_expired( bool bWatched )
++{
++	if ( !( s_ulScreen >> 63 ) )
++		return false;
++	const uint64_t ulNow = get_time_in_nanos();
++	if ( bWatched && !s_bReleased )
++		s_ulLastWanted = ulNow;
++	const uint64_t ulLast = s_ulLastWanted;
++	if ( ulNow < ulLast || ulNow - ulLast < k_ulGrace )
++		return false;
++	s_ulScreen = 0;
++	ss_log.infof( "nobody watches any more, back to the real display" );
++	return true;
++}
++
++static gamescope::ConCommand cc_stream_screen( "stream_screen", "Move the session to a virtual screen for a stream: <width>x<height>@<hz>[:hdr], release or off",
++[]( std::span<std::string_view> svArgs )
++{
++	if ( svArgs.size() < 2 || !GetBackend() )
++		return;
++	const std::string sArg{ svArgs[1] };
++	if ( sArg == "release" )
++	{
++		s_ulLastWanted = get_time_in_nanos();
++		s_bReleased = true;
++		return;
++	}
++	if ( sArg == "off" )
++	{
++		if ( s_ulScreen.exchange( 0 ) )
++		{
++			ss_log.infof( "off, back to the real display" );
++			GetBackend()->DirtyState( true, true );
++		}
++		return;
++	}
++	unsigned w = 0, h = 0, hz = 0;
++	int nEnd = 0;
++	if ( sscanf( sArg.c_str(), "%5ux%5u@%4u%n", &w, &h, &hz, &nEnd ) != 3 || w < 320 || h < 200 || w > 16384 || h > 16384 || hz < 24 || hz > 500 )
++	{
++		ss_log.errorf( "not understood: %s", sArg.c_str() );
++		return;
++	}
++	const bool bHDR = sArg.substr( nEnd ) == ":hdr";
++	const uint64_t ulNew = ( 1ull << 63 ) | ( uint64_t( bHDR ) << 62 ) | ( uint64_t( hz ) << 32 ) | ( uint64_t( h ) << 16 ) | w;
++	s_ulLastWanted = get_time_in_nanos();
++	s_bReleased = false;
++	if ( s_ulScreen.exchange( ulNew ) != ulNew )
++	{
++		ss_log.infof( "virtual screen %ux%u@%u%s", w, h, hz, bHDR ? " HDR" : "" );
++		GetBackend()->DirtyState( true, true );
++	}
++});
+diff --git a/src/stream_screen.hpp b/src/stream_screen.hpp
+new file mode 100644
+index 0000000..39ca2b8
+--- /dev/null
++++ b/src/stream_screen.hpp
+@@ -0,0 +1,18 @@
++#pragma once
++#include <atomic>
++#include <cstdint>
++
++// A streaming host borrows the session: the output goes to a screen that exists only here, at
++// the size of the device that watches, and whoever takes the PipeWire stream gets its pictures.
++//   stream_screen 2622x1206@120:hdr   take it (or change it)
++//   stream_screen release             give it back in k_ulGrace, unless it is taken again
++//   stream_screen off                 give it back now
++struct StreamScreen_t
++{
++	bool bOn = false;
++	bool bHDR = false;
++	uint32_t uWidth = 0, uHeight = 0, uRefresh = 0;
++};
++StreamScreen_t stream_screen_get();
++// True once when the grace is over and the real display should come back.
++bool stream_screen_expired( bool bWatched );

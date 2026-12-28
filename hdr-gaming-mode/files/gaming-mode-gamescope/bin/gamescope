@@ -1,0 +1,19 @@
+#!/bin/bash
+# Gaming Mode's gamescope with a virtual HDR screen for streams. Falls back to the system's own when
+#  - the system's version changed (an update: ours has to be rebuilt for it),
+#  - the file "off" exists next to it, or
+#  - ours did not live for 30 s the last time (then until the file "failed" is deleted).
+here=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+sys=${GS_SYSTEM:-/usr/bin/gamescope}; ours=$here/real/gamescope
+state=${XDG_STATE_HOME:-$HOME/.local/state}/gaming-mode-gamescope; mkdir -p "$state"
+say() { echo "gaming-mode-gamescope: $*" >&2; }
+# Only Gaming Mode itself; a game that starts its own gamescope gets the system's.
+case " $* " in *" --generate-drm-mode "*) ;; *) exec "$sys" "$@" ;; esac
+want=${GS_WANT:-3.17.2-1}; have=${GS_HAVE:-$(pacman -Q gamescope 2>/dev/null | cut -d' ' -f2)}
+[ -e "$state/starting" ] && mv "$state/starting" "$state/failed"
+if [ -e "$here/off" ] || [ -e "$state/failed" ] || [ "$have" != "$want" ] || [ ! -x "$ours" ]; then
+	say "using the system's gamescope ($have)"; exec "$sys" "$@"
+fi
+: > "$state/starting"
+( sleep "${GS_PROOF:-30}"; kill -0 $$ 2>/dev/null && rm -f "$state/starting" ) </dev/null >/dev/null 2>&1 &
+say "using the patched gamescope"; exec "$ours" "$@"
