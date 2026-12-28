@@ -10,7 +10,7 @@ import decky
 
 import ca_certs
 
-RELEASES_API = "https://api.github.com/repos/jjuuzzii/decky-ha-mqtt-plugin/releases/latest"
+RELEASES_API = "https://api.github.com/repos/sysmoon14/decky-ha-mqtt-plugin/releases/latest"
 
 
 def _ssl_context():

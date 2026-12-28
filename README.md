@@ -44,6 +44,12 @@ between devices, all over MQTT.
 
 > Built with the help of AI (Claude Code). Not affiliated with Valve.
 
+> **This is a fork** of [jjuuzzii/decky-ha-mqtt-plugin](https://github.com/jjuuzzii/decky-ha-mqtt-plugin),
+> which wrote versions up to 0.6.1. Added here: Sunshine/Moonlight detection, cover art, power
+> commands that check they worked, and the [virtual display](#virtual-display-sunshine--moonlight).
+> There is no release of the fork yet, so the installers below still fetch the original:
+> to get this version, [build it from source](#building-from-source).
+
 ## Requirements
 
 - SteamOS 3.x with [Decky Loader](https://decky.xyz/) installed
@@ -222,6 +228,22 @@ access or Sunshine credentials.
 - A session counts as active while a Moonlight client is connected. Closing Moonlight
   ends it even if the game keeps running on the host.
 
+## Virtual display (Sunshine / Moonlight)
+
+An optional service in [`stream-display/`](stream-display/README.md) adds a "Virtual Display" entry
+to Moonlight: Gaming Mode moves to a screen the size of the client's, and back to the TV afterwards.
+"Desktop" keeps streaming what is on the TV.
+
+It switches screens, so it needs root, and it is a service of its own rather than part of the plugin:
+restarting Decky or updating the plugin leaves a running stream alone. Install it with
+`sudo stream-display/install.sh` (AMD graphics card with a free DisplayPort, Sunshine run by
+[Decky Sunshine](https://github.com/s0t7x/decky-sunshine)).
+
+With the service installed, the plugin panel gets a **Virtual display** section: what it is doing,
+**Stream with the TV off**, and a button that ends the stream and gives the picture back to the TV.
+Over MQTT, `virtual_display` in `<base>/streaming/attributes` says whether a Sunshine stream uses it
+(the TV is dark) or shows the TV's own picture.
+
 ## Building from source
 
 Frontend (any OS with Node.js + pnpm):
@@ -237,6 +259,13 @@ Python dependencies must be vendored into `py_modules/` **as Linux packages**:
 pip install --target=py_modules --platform manylinux2014_x86_64 --python-version 311 \
     --implementation cp --abi abi3 --only-binary=:all: --no-deps psutil==5.9.8
 pip install --target=py_modules --no-deps paho-mqtt==1.6.1
+```
+
+Tests need nothing but Python:
+
+```bash
+python3 -B -m unittest discover -s tests
+python3 -B stream-display/tests/test_streamdisplay.py
 ```
 
 Then zip the folder (`plugin.json`, `package.json`, `main.py`, `dist/`, `py_modules/`)

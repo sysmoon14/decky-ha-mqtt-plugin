@@ -10,6 +10,7 @@ import external_volume
 import plugin_settings
 import system_stats
 import update_check
+import virtual_display
 from audio_volume import AudioVolumeMonitor
 from external_volume import ExternalVolumeServer
 from guide_button import GuideButtonMonitor
@@ -52,6 +53,7 @@ class Plugin:
         self._running_app = {"appid": None, "name": ""}
         # Streaming state per source; <base>/streaming is ON if any is active.
         self._streaming = {"steam_link": False, "sunshine": False}
+        self._on_virtual_display = False
         self.sunshine = SunshineMonitor(
             self.loop,
             lambda active: self._set_stream_source("sunshine", active),
@@ -119,6 +121,8 @@ class Plugin:
         self.volume_monitor.start()
         self.guide_button.start()
 
+        if self._streaming["sunshine"]:
+            await self._set_stream_source("sunshine", True)  # adds which screen it uses
         if self.settings.get("sunshine_enabled", True):
             self.sunshine.start()
 
@@ -366,7 +370,14 @@ class Plugin:
 
     async def _set_stream_source(self, source: str, active: bool):
         self._streaming[source] = bool(active)
-        self.mqtt.publish_streaming(self._streaming)
+        # Sunshine only starts streaming once the virtual display is up, so the
+        # service's answer is already the right one here.
+        if source == "sunshine":
+            state = await virtual_display.ask() if active else {}
+            if self._streaming["sunshine"] != active:
+                return  # it stopped or started again while we asked
+            self._on_virtual_display = state.get("phase") == "active"
+        self.mqtt.publish_streaming(self._streaming, self._on_virtual_display)
         await decky.emit("streaming_changed", dict(self._streaming))
 
     async def sunshine_configure(self, enabled: bool, port=47989) -> dict:
@@ -382,6 +393,17 @@ class Plugin:
             "sunshine_enabled": bool(self.settings.get("sunshine_enabled", True)),
             "sunshine_video_port": self.sunshine.video_port,
         }
+
+    # -- virtual display service, callable from the frontend ----------------
+    async def virtual_display_status(self) -> dict:
+        return await virtual_display.ask()
+
+    async def virtual_display_release(self) -> dict:
+        """End the stream on the virtual display and give the real screen back."""
+        return await virtual_display.ask("release")
+
+    async def virtual_display_standby(self, enabled: bool) -> dict:
+        return await virtual_display.ask(f"standby {'on' if enabled else 'off'}")
 
     async def check_update(self) -> dict:
         now = time.monotonic()

@@ -44,6 +44,17 @@ interface StreamingState {
   sunshine_video_port?: number;
 }
 
+interface VirtualDisplay {
+  installed: boolean;
+  available: boolean;
+  phase?: "idle" | "active" | "returning";
+  width?: number;
+  height?: number;
+  refresh?: number;
+  hdr?: boolean;
+  standby?: boolean;
+}
+
 interface ConnectionStatus {
   connected: boolean;
   error: string | null;
@@ -102,6 +113,11 @@ const getStreamingState = callable<[], StreamingState>("get_streaming_state");
 const sunshineConfigure = callable<[enabled: boolean, port: number], StreamingState>(
   "sunshine_configure"
 );
+const virtualDisplayStatus = callable<[], VirtualDisplay>("virtual_display_status");
+const virtualDisplayRelease = callable<[], VirtualDisplay>("virtual_display_release");
+const virtualDisplayStandby = callable<[enabled: boolean], VirtualDisplay>(
+  "virtual_display_standby"
+);
 const powerAck = callable<[action: string, ok: boolean, error: string], void>("power_ack");
 
 // Steam's own power calls, the same ones its power menu uses. Unlike
@@ -111,6 +127,14 @@ const STEAM_POWER_CALLS: Record<string, string> = {
   shutdown: "ShutdownPC",
   reboot: "RestartPC",
 };
+
+function virtualDisplayText(d: VirtualDisplay): string {
+  if (!d.available) return "Not running";
+  const mode = `${d.width}×${d.height} at ${d.refresh} Hz${d.hdr ? ", HDR" : ""}`;
+  if (d.phase === "active") return `On: ${mode}`;
+  if (d.phase === "returning") return "Waiting for the TV";
+  return "Ready";
+}
 
 function Content() {
   const [settings, setSettings] = useState<Settings | null>(null);
@@ -125,6 +149,7 @@ function Content() {
   const [saving, setSaving] = useState(false);
   const [runningAppName, setRunningAppName] = useState<string>("");
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
+  const [display, setDisplay] = useState<VirtualDisplay | null>(null);
   const [streaming, setStreaming] = useState<StreamingState>({
     steam_link: false,
     sunshine: false,
@@ -166,12 +191,14 @@ function Content() {
       }
     );
 
+    virtualDisplayStatus().then(setDisplay).catch(() => {});
     setRunningAppName((Router.MainRunningApp as any)?.display_name ?? "");
     checkUpdate().then(setUpdate).catch(() => {});
 
     const poll = setInterval(() => {
       getConnectionStatus().then(setStatus);
       getStreamingState().then(setStreaming).catch(() => {});
+      virtualDisplayStatus().then(setDisplay).catch(() => {});
       setRunningAppName((Router.MainRunningApp as any)?.display_name ?? "");
     }, 10000);
 
@@ -225,6 +252,15 @@ function Content() {
     toaster.toast({
       title: "Sunshine",
       body: enabled ? "Sunshine detection enabled." : "Sunshine detection disabled.",
+    });
+  };
+
+  const changeDisplay = async (change: Promise<VirtualDisplay>, done: string) => {
+    const state = await change;
+    setDisplay(state);
+    toaster.toast({
+      title: "Virtual display",
+      body: state.available ? done : "The service didn't answer. Nothing was changed.",
     });
   };
 
@@ -431,6 +467,41 @@ function Content() {
           </>
         )}
       </PanelSection>
+
+      {display?.installed && (
+        <PanelSection title="Virtual display">
+          <PanelSectionRow>
+            <Field label="Status">{virtualDisplayText(display)}</Field>
+          </PanelSectionRow>
+          {display.available && (
+            <>
+              <PanelSectionRow>
+                <ToggleField
+                  label="Stream with the TV off"
+                  description="Keeps a virtual screen ready while no real one is found, so Moonlight can still connect and use HDR"
+                  checked={!!display.standby}
+                  onChange={(value) =>
+                    changeDisplay(
+                      virtualDisplayStandby(value),
+                      value ? "Ready to stream with the TV off." : "Streaming needs the TV on."
+                    )
+                  }
+                />
+              </PanelSectionRow>
+              {display.phase === "active" && (
+                <PanelSectionRow>
+                  <ButtonItem
+                    layout="below"
+                    onClick={() => changeDisplay(virtualDisplayRelease(), "The picture is going back to the TV.")}
+                  >
+                    End stream, use the TV
+                  </ButtonItem>
+                </PanelSectionRow>
+              )}
+            </>
+          )}
+        </PanelSection>
+      )}
 
       <PanelSection title="Volume Buttons (+/-)">
         <PanelSectionRow>

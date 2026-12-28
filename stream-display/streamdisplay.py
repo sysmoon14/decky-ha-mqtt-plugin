@@ -4,10 +4,11 @@
 While Moonlight runs the "Virtual Display" entry, a spare DisplayPort of the graphics card gets a made-up EDID and is
 forced on, the real screens are forced off, and Gaming Mode (or the desktop) moves over. It moves back when the session
 is quit, when no stream has run for END_GRACE s, or when this service stops. Sunshine (sandboxed) talks to it through
-files in COMM, so nothing can hang if the service is down. Idea and the poke/ordering findings: SteamOS-VD-Sunshine by
+files in COMM, so nothing can hang if the service is down. The Decky plugin asks and steers it through the socket CONTROL.
+Idea and the poke/ordering findings: SteamOS-VD-Sunshine by
 joonashamunen and sunshine_virt_display by frostplexx (both MIT).
 """
-import json, os, re, signal, subprocess, sys, time
+import json, os, re, shutil, signal, socket, subprocess, sys, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -17,9 +18,12 @@ SYS = Path(os.environ.get("SD_SYS", "/sys"))
 PROC = Path(os.environ.get("SD_PROC", "/proc"))
 COMM = Path(os.environ.get("SD_COMM", "/root/.var/app/dev.lizardbyte.app.Sunshine/config/streamdisplay"))
 STATE = Path(os.environ.get("SD_STATE", "/run/streamdisplay/state.json"))
+CONTROL = Path(os.environ.get("SD_CONTROL", "/run/streamdisplay/control"))
+CONTROL_GROUP = os.environ.get("SD_GROUP", "deck")              # who may use it, besides root
+CONFIG = Path(os.environ.get("SD_CONFIG", "/opt/streamdisplay/config.json"))   # what was set from the panel
 VIDEO_PORT = int(os.environ.get("SD_BASE_PORT", "47989")) + 9   # Sunshine holds it only while a client streams
 START_GRACE, END_GRACE = 60, 20                                 # seconds without a stream: before the first, after it
-STANDBY = os.environ.get("SD_STANDBY", "0") == "1"   # no screen detected at all (TV off): a 1080p virtual one, so streams can start
+STANDBY = os.environ.get("SD_STANDBY", "0") == "1"   # unless set from the panel; no screen detected at all (TV off): a 1080p virtual one, so streams can start
 READY, BACK = 12, 5                                             # seconds to wait for the compositor to move over / back
 # seconds after the virtual screen is gone: the real one is unplugged and plugged back in once (0 = never). A TV that is
 # switched on as the stream ends (Home Assistant) can still be waking when the screen comes back, miss the new link and
@@ -146,7 +150,7 @@ class Display:
             poke()
             time.sleep(1.5)              # the compositor lets go of the old mode, or "enabled" below is the old one's
         real = sorted(set(known) | {p for p, st in outs.items() if st == "connected" and p != port})
-        self.save(phase="active", card=c, port=port, real=real)      # before anything is switched: a crash can be undone
+        self.save(phase="active", card=c, port=port, real=real, mode=[w, h, hz, bool(hdr)])      # before anything is switched: a crash can be undone
         try:
             write(override_file(c, port), data)
             for p in real:
@@ -254,6 +258,11 @@ class Service:
         self.seen, self.since, self.until = False, 0.0, None
         self.slept, self.pokes = self._slept(), 0
         self.dark = None
+        self.standby, self.sock = STANDBY, None
+        try:
+            self.standby = json.loads(CONFIG.read_text())["standby"] is True
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
 
     @staticmethod
     def _slept():
@@ -298,6 +307,56 @@ class Service:
         (COMM / "stop").touch()          # ends the entry's command, so Sunshine ends the paused session
         self.d.give_back()
 
+    # the panel's side: one line in, one line of JSON back
+    def open_control(self):
+        CONTROL.parent.mkdir(parents=True, exist_ok=True)
+        CONTROL.unlink(missing_ok=True)
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.bind(str(CONTROL))
+        os.chmod(CONTROL, 0o600)
+        try:
+            shutil.chown(CONTROL, group=CONTROL_GROUP)
+            os.chmod(CONTROL, 0o660)
+        except (LookupError, OSError) as e:
+            log(f"control: only root can use it ({e})")
+        s.listen(4)
+        s.setblocking(False)
+        self.sock = s
+
+    def poll_control(self):
+        if self.sock is None:
+            return
+        for _ in range(4):
+            try:
+                c, _addr = self.sock.accept()
+            except BlockingIOError:
+                return
+            with c:
+                try:
+                    c.settimeout(0.5)
+                    c.sendall(json.dumps(self.control(c.recv(200).decode("ascii", "replace"))).encode() + b"\n")
+                except OSError:
+                    pass                 # gone again
+
+    def control(self, text):
+        x = text.split()
+        if x == ["release"]:
+            if self.d.phase == "active":
+                self.end("screen asked back from the panel")
+        elif len(x) == 2 and x[0] == "standby" and x[1] in ("on", "off"):
+            self.standby, self.dark = x[1] == "on", None
+            tmp = CONFIG.with_suffix(".tmp")
+            try:
+                tmp.write_text(json.dumps({"standby": self.standby}))
+                tmp.replace(CONFIG)
+            except OSError as e:
+                log(f"standby is {x[1]} until the next start: {e}")
+        elif x != ["status"]:
+            return {"error": "not understood"}
+        w, h, hz, hdr = self.d.s.get("mode") or (0, 0, 0, False)
+        return {"phase": self.d.phase, "width": w, "height": h, "refresh": hz, "hdr": hdr, "standby": self.standby,
+                "streaming": streaming()}
+
     def tick(self):
         now = time.monotonic()
         s = self._slept()
@@ -315,7 +374,7 @@ class Service:
                 self.seen, self.since = True, now
             elif now - self.since > (END_GRACE if self.seen else START_GRACE):
                 self.end("no stream")
-        elif self.d.phase == "idle" and STANDBY:
+        elif self.d.phase == "idle" and self.standby:
             if "connected" in connectors(card()).values():
                 self.dark = None
             elif self.dark is None:
@@ -337,12 +396,17 @@ class Service:
             raise SystemExit
         signal.signal(signal.SIGTERM, quit_)
         signal.signal(signal.SIGINT, quit_)
+        try:
+            self.open_control()
+        except OSError as e:
+            log(f"control: {e}")         # streams work without the panel
         log("ready")
         next_tick = 0.0
         try:
             while True:
                 try:
                     self.poll_request()
+                    self.poll_control()
                     if time.monotonic() >= next_tick:
                         next_tick = time.monotonic() + 1
                         self.tick()
@@ -350,6 +414,7 @@ class Service:
                     log(f"error: {e!r}")
                 time.sleep(0.25 if self.d.phase == "idle" else 0.5)
         finally:
+            CONTROL.unlink(missing_ok=True)
             (COMM / "stop").touch()
             self.d.restore()
 

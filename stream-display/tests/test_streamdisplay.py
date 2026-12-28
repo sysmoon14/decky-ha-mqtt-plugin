@@ -1,7 +1,7 @@
-import importlib, json, os, sys, tempfile, time, unittest, subprocess
+import grp, json, os, socket, sys, tempfile, time, unittest, subprocess
 from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent; sys.path.insert(0, str(ROOT))
-T = Path(tempfile.mkdtemp()); os.environ.update(SD_SYS=str(T/"sys"), SD_PROC=str(T/"proc"), SD_COMM=str(T/"comm"), SD_STATE=str(T/"run/state.json"))
+T = Path(tempfile.mkdtemp()); os.environ.update(SD_SYS=str(T/"sys"), SD_PROC=str(T/"proc"), SD_COMM=str(T/"comm"), SD_STATE=str(T/"run/state.json"), SD_CONTROL=str(T/"run/control"), SD_CONFIG=str(T/"config.json"), SD_GROUP=grp.getgrgid(os.getgid()).gr_name)
 import streamdisplay as sd, edid, apps
 
 
@@ -119,8 +119,29 @@ class Case(unittest.TestCase):
         for t in ("", "connect", "connect x 1 2 3 4", "connect x a b c d", "connect x 99999 1 1 false", "release", "$(reboot)"): self.ask(t)
         self.assertEqual(self.s.d.phase, "idle"); self.assertEqual(self.k.writes, [])
     def test_standby(self):
-        self.up(tv=False); sd.STANDBY = True; self.ticks(20); self.assertEqual((self.s.d.phase, self.k.en("DP-1")), ("returning", "enabled"))
+        self.up(tv=False); self.s.standby = True; self.ticks(20); self.assertEqual((self.s.d.phase, self.k.en("DP-1")), ("returning", "enabled"))
         self.k.tv = True; self.ticks(4); self.assertEqual(self.s.d.phase, "idle"); self.assertTrue(self.k.clean())
+    def test_panel_status(self):
+        self.up(); self.assertEqual(self.s.control("status"), {"phase": "idle", "width": 0, "height": 0, "refresh": 0, "hdr": False, "standby": False, "streaming": False})
+        self.ask("connect a1 3840 2160 120 true"); self.k.stream(True); s = self.s.control("status")
+        self.assertEqual((s["phase"], s["width"], s["height"], s["refresh"], s["hdr"], s["streaming"]), ("active", 3840, 2160, 60, True, True))
+    def test_panel_release(self):
+        self.up(); self.connect(); self.k.stream(True); self.ticks(5); self.assertEqual(self.s.control("release")["phase"], "returning")
+        self.assertTrue((T/"comm/stop").exists()); self.k.stream(False); self.ticks(4); self.assertEqual(self.s.d.phase, "idle"); self.assertTrue(self.k.clean())
+        n = len(self.k.writes); self.assertEqual(self.s.control("release")["phase"], "idle"); self.assertEqual(len(self.k.writes), n)
+    def test_panel_standby_is_kept(self):
+        self.up(tv=False); self.assertTrue(self.s.control("standby on")["standby"]); self.assertTrue(sd.Service().standby)
+        self.ticks(20); self.assertEqual(self.s.d.phase, "returning"); self.k.tv = True; self.ticks(4)
+        self.assertFalse(self.s.control("standby off")["standby"]); sd.STANDBY = True; self.assertFalse(sd.Service().standby)     # the panel wins
+    def test_panel_junk(self):
+        self.up()
+        for t in ("", "standby", "standby maybe", "connect a 1920 1080 60 false", "release now", "\ufffd"): self.assertEqual(self.s.control(t), {"error": "not understood"})
+        Path(os.environ["SD_CONFIG"]).write_text("[1]"); self.assertFalse(sd.Service().standby); self.assertEqual(self.k.writes, [])
+    def test_panel_socket(self):
+        self.up(); self.s.open_control(); self.addCleanup(self.s.sock.close); p = os.environ["SD_CONTROL"]; self.assertEqual(os.stat(p).st_mode & 0o777, 0o660)
+        c = socket.socket(socket.AF_UNIX); self.addCleanup(c.close); c.settimeout(2); c.connect(p); c.sendall(b"status\n"); self.s.poll_control()
+        self.assertEqual(json.loads(c.recv(1000))["phase"], "idle"); self.s.poll_control()
+        gone = socket.socket(socket.AF_UNIX); gone.connect(p); gone.close(); self.s.poll_control()       # a caller that hangs up
     def test_standby_off(self): self.up(tv=False); self.ticks(100); self.assertEqual(self.k.writes, [])
     def test_edid(self):
         for w, h, r in ((1920, 1080, 60), (1280, 800, 90), (3840, 2160, 120), (2796, 1290, 120), (1920, 1080, 240)):
