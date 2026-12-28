@@ -240,6 +240,7 @@ are installed; this plugin adds the rest of the Steam library:
 
 - every game, installed or not, non-Steam games too, with when and how long you played. Games you hid in
   Steam stay hidden;
+- your Steam collections and favourites, each with the games you put in it;
 - which installed games can't be played just now, because somebody else in your Steam Family is playing
   the last copy, and who that is if Steam knows their name;
 - covers, wide pictures and logos, your own (e.g. from SteamGridDB) before Steam's, at a size for a TV;

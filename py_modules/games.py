@@ -88,6 +88,7 @@ class Games:
         )
         self._sent = []  # the library as the frontend sent it
         self.library = []  # the same, but with what is installed put right
+        self.collections = []  # the owner's own, and their favourites: {"name", "games": ids}
         self.hidden = []  # what Rubylight knows the hidden ones by: it lists those that are installed all the same
         self._taken = (float("-inf"), {})  # when it was looked at, {id of a game with no copy left just now: who has the last}
         self._looking = asyncio.Lock()
@@ -199,7 +200,7 @@ class Games:
         try:
             with open(os.path.join(self._dir, "library.json")) as f:
                 kept = json.load(f)
-            self._take(kept["games"], kept["hidden"])
+            self._take(kept["games"], kept["hidden"], kept.get("collections"))
         except (OSError, ValueError, KeyError, TypeError):
             pass  # the first time
         try:
@@ -209,7 +210,7 @@ class Games:
         except (OSError, ValueError, KeyError, TypeError):
             pass
 
-    def _take(self, games, hidden):
+    def _take(self, games, hidden, collections):
         library, missing = [], self.unifideck.missing
         for g in games:
             game_id = str(g["id"])
@@ -220,21 +221,33 @@ class Games:
         self.library = library
         self.hidden = sorted({int(app) for app in hidden})
         self._by_id = {g["id"]: g for g in library}
+        self.collections = self._sort_out(collections)
 
-    async def set_library(self, games, hidden=()) -> None:
-        """From the frontend: every game Steam shows, whenever something about them changed, and which it has been told to hide."""
+    def _sort_out(self, collections) -> list:
+        """Those with something in them, of the games that are here. One that's called the same as another is one with it."""
+        found = {}
+        for c in collections or ():
+            name = " ".join(str(c["name"]).split())[:80]
+            games = [g for g in map(str, c["games"]) if g in self._by_id]
+            if name and games:
+                found.setdefault(name, {}).update(dict.fromkeys(games))
+        return [{"name": name, "games": list(games)} for name, games in found.items()]
+
+    async def set_library(self, games, hidden=(), collections=()) -> None:
+        """From the frontend: every game Steam shows, whenever something about them changed, which it has been told to hide, and
+        the collections they're in."""
         self._steam = True
         if not isinstance(games, list) or not games and self.library:
             return  # Steam is still loading
         await self._run(self.unifideck.look)
-        if self._changed(games, hidden or ()):
-            await self._run(self._write, "library.json", {"games": self.library, "hidden": self.hidden})
+        if self._changed(games, hidden or (), collections or ()):
+            await self._run(self._write, "library.json", {"games": self.library, "hidden": self.hidden, "collections": self.collections})
             await self._tell()
 
-    def _changed(self, games, hidden) -> bool:
-        before = self.library, self.hidden
-        self._take(games, hidden)
-        if (self.library, self.hidden) == before:
+    def _changed(self, games, hidden, collections) -> bool:
+        before = self.library, self.hidden, self.collections
+        self._take(games, hidden, collections)
+        if (self.library, self.hidden, self.collections) == before:
             return False
         self._told = (None, 0.0, b"", "")
         return True
@@ -252,7 +265,7 @@ class Games:
         last = None
         while True:
             try:
-                if await self._run(self.unifideck.look) and self._changed(self._sent, self.hidden):
+                if await self._run(self.unifideck.look) and self._changed(self._sent, self.hidden, self.collections):
                     await self._tell()
                 now = self._to_leave_out()
                 # Steam and Unifideck take a while to start, and to put a game on: only what stays so counts.
@@ -336,7 +349,7 @@ class Games:
         with them ("chl-1a2b3c": a cover, a hero and a logo). Then a mark for all of that together."""
         library, when, body, tag = self._told
         if library is not self.library or time.monotonic() - when > _ART_AGAIN:
-            library, hidden = self.library, self.hidden
+            library, hidden, collections = self.library, self.hidden, self.collections
             pictures = await self._run(self._look_for_pictures, library)
             games = []
             for g in library:
@@ -344,7 +357,7 @@ class Games:
                 for key in ("sort", "installed", "played", "minutes", "released", "score", "couch", "steam"):
                     game[key] = g.get(key)
                 games.append({k: v for k, v in game.items() if v})
-            body = json.dumps({"games": games, "hidden": hidden}, ensure_ascii=False, separators=(",", ":")).encode()
+            body = json.dumps({"games": games, "hidden": hidden, "collections": collections}, ensure_ascii=False, separators=(",", ":")).encode()
             tag = hashlib.sha256(body).hexdigest()[:20]
             if library is self.library:
                 self._told = (library, time.monotonic(), body, tag)

@@ -193,6 +193,34 @@ class GamesTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((gone.get("installed"), gone["art"].split("-")[0]), (None, "c"))
         self.assertEqual((await ask("GET", "/library", more=f"X-Harbour: 1\r\nIf-None-Match: {headers['etag']}\r\n"))[0], 304)
 
+    async def test_the_owners_collections(self):
+        """With only what is in the library, whatever Steam has in them, and kept over a restart."""
+        library = [dict(OVER), dict(KART), dict(GONE)]
+        mine = [{"name": "Favorites", "games": [KART["id"]]}, {"name": " To  finish ", "games": [GONE["id"], "570", OVER["id"]]}, {"name": "Soundtracks", "games": ["99"]}, {"name": "", "games": [OVER["id"]]}]
+        await self.games.set_library(library, [], mine)
+        first = await ask("GET", "/library")
+        want = [{"name": "Favorites", "games": [KART["id"]]}, {"name": "To finish", "games": [GONE["id"], OVER["id"]]}]
+        self.assertEqual(json.loads(first[2])["collections"], want)
+        again = games.Games(asyncio.get_running_loop(), lambda: self.settings)
+        self.assertEqual(again.collections, want)
+        # Moving a game is news, though nothing about the games themselves is.
+        await self.games.set_library(library, [], mine[:1])
+        second = await ask("GET", "/library")
+        self.assertNotEqual(first[1]["etag"], second[1]["etag"])
+        self.assertEqual(json.loads(second[2])["collections"], want[:1])
+        fakes.emitted.clear()
+        await self.games.set_library(library, [], mine[:1])
+        self.assertEqual(fakes.emitted, [])
+
+    async def test_a_library_kept_by_an_older_version(self):
+        await self.fill(OVER)
+        kept = next(self.home.rglob("library.json"))
+        old = json.loads(kept.read_text())
+        del old["collections"]
+        kept.write_text(json.dumps(old))
+        again = games.Games(asyncio.get_running_loop(), lambda: self.settings)
+        self.assertEqual((len(again.library), again.collections), (1, []))
+
     async def test_hidden_ones_are_told_apart(self):
         """Rubylight lists them, so Harbour has to know which to leave out."""
         await self.fill(OVER, hidden=[570, 400])

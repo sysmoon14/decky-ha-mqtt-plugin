@@ -25,7 +25,7 @@ export const gamesState = callable<[], GamesState>("games_state");
 export const gamesSet = callable<[enabled: boolean], GamesState>("games_set");
 export const gamesPairing = callable<[enabled: boolean], GamesState>("games_pairing");
 export const gamesShortcuts = callable<[enabled: boolean], GamesState>("games_shortcuts");
-const sendLibrary = callable<[games: Game[], hidden: number[]], void>("games_library");
+const sendLibrary = callable<[games: Game[], hidden: number[], collections: Collection[]], void>("games_library");
 const answer = callable<[token: string, value: unknown], void>("games_answer");
 
 const SHORTCUT = 1073741824; // a non-Steam game
@@ -45,6 +45,11 @@ interface Game {
   score?: number;
   couch?: boolean;
   cover?: string;
+}
+
+interface Collection {
+  name: string;
+  games: string[]; // by id
 }
 
 // Some of Steam's fields throw until they are filled in.
@@ -88,6 +93,19 @@ function readLibrary(): { games: Game[]; hidden: number[] } {
   }
   // always in the same order, so that the backend can tell when something changed
   return { games: games.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)), hidden };
+}
+
+// The collections the owner made, as the Library's own tab has them, and their favourites. Steam makes others itself, of what is
+// installed or of everything that isn't in one. The backend leaves out what isn't in the library.
+function readCollections(): Collection[] {
+  const all = get<any[]>(() => [...collectionStore.userCollections]) ?? [];
+  return all
+    .filter((c) => get(() => c.bIsDeletable) || get(() => c.id) === "favorite")
+    .map((c) => ({
+      name: get<string>(() => c.displayName) ?? "",
+      games: (get<any[]>(() => [...c.allApps]) ?? []).map((a) => get<string>(() => String(a.gameid)) ?? "").sort(),
+    }))
+    .filter((c) => c.name && c.games.length);
 }
 
 // The part of a SteamID that says whose it is: 0 is nobody's.
@@ -160,8 +178,15 @@ export function startGames(): () => void {
   const report = () => {
     if (!enabled) return;
     const { games, hidden } = readLibrary();
-    quiet(sendLibrary(games, hidden));
+    const collections = readCollections();
+    sorted = JSON.stringify(collections);
+    quiet(sendLibrary(games, hidden, collections));
   };
+  // Steam says nothing when a game is put in a collection, so that's looked at now and then.
+  let sorted = "";
+  const resort = setInterval(() => {
+    if (enabled && JSON.stringify(readCollections()) !== sorted) reportSoon(1000);
+  }, 60 * 1000);
   // Who is playing what changes by the minute, so that's looked at when a TV asks.
   const look = (token: string) => quiet(readTaken().then((taken) => answer(token, taken)));
   let soon: ReturnType<typeof setTimeout> | undefined;
@@ -253,6 +278,7 @@ export function startGames(): () => void {
   return () => {
     stopped = true;
     clearInterval(again);
+    clearInterval(resort);
     timers.forEach(clearTimeout);
     listeners.forEach(([name, listener]) => removeEventListener(name, listener));
     hook?.unregister?.();

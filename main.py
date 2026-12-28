@@ -404,8 +404,8 @@ class Plugin:
         await self.games.turn_shortcuts(enabled)
         return self.games.state()
 
-    async def games_library(self, games: list, hidden: list = None) -> None:
-        await self.games.set_library(games, hidden)
+    async def games_library(self, games: list, hidden: list = None, collections: list = None) -> None:
+        await self.games.set_library(games, hidden, collections)
 
     async def games_answer(self, token: str, value=None) -> None:
         await self.games.answer(token, value)

@@ -137,6 +137,18 @@ function readLibrary() {
     // always in the same order, so that the backend can tell when something changed
     return { games: games.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)), hidden };
 }
+// The collections the owner made, as the Library's own tab has them, and their favourites. Steam makes others itself, of what is
+// installed or of everything that isn't in one. The backend leaves out what isn't in the library.
+function readCollections() {
+    const all = get(() => [...collectionStore.userCollections]) ?? [];
+    return all
+        .filter((c) => get(() => c.bIsDeletable) || get(() => c.id) === "favorite")
+        .map((c) => ({
+        name: get(() => c.displayName) ?? "",
+        games: (get(() => [...c.allApps]) ?? []).map((a) => get(() => String(a.gameid)) ?? "").sort(),
+    }))
+        .filter((c) => c.name && c.games.length);
+}
 // The part of a SteamID that says whose it is: 0 is nobody's.
 const account = (id) => get(() => Number(BigInt.asUintN(32, BigInt(String(id))))) ?? 0;
 // A game's details as the Steam client has them now. What Steam's own interface has loaded can be old.
@@ -195,8 +207,16 @@ function startGames() {
         if (!enabled)
             return;
         const { games, hidden } = readLibrary();
-        quiet(sendLibrary(games, hidden));
+        const collections = readCollections();
+        sorted = JSON.stringify(collections);
+        quiet(sendLibrary(games, hidden, collections));
     };
+    // Steam says nothing when a game is put in a collection, so that's looked at now and then.
+    let sorted = "";
+    const resort = setInterval(() => {
+        if (enabled && JSON.stringify(readCollections()) !== sorted)
+            reportSoon(1000);
+    }, 60 * 1000);
     // Who is playing what changes by the minute, so that's looked at when a TV asks.
     const look = (token) => quiet(readTaken().then((taken) => answer(token, taken)));
     let soon;
@@ -277,6 +297,7 @@ function startGames() {
     return () => {
         stopped = true;
         clearInterval(again);
+        clearInterval(resort);
         timers.forEach(clearTimeout);
         listeners.forEach(([name, listener]) => removeEventListener(name, listener));
         hook?.unregister?.();
