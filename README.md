@@ -194,7 +194,7 @@ With the default base topic `decky/steamdeck` (configurable):
 | `<base>/streaming/attributes`    | JSON                             | Retained; `source` (`sunshine` / `steam_link` / `none`) plus per-source booleans |
 | `<base>/streaming/sunshine`      | `ON` / `OFF`                     | Retained; Sunshine/Moonlight session active only                                  |
 | `<base>/update`                  | JSON                             | Retained; installed/latest plugin version for the HA update entity |
-| `<base>/power/set` (subscribe)   | `suspend` / `shutdown` / `reboot`| Executes the action; `wake` is ignored by the plugin (handled by HA, see above) |
+| `<base>/power/set` (subscribe)   | `suspend` / `shutdown` / `reboot`| Executes the action; `wake` is ignored by the plugin (handled by HA, see above). Publish without retain: retained commands are ignored and cleared, so a stray retained `reboot` can't cause a boot loop |
 
 `stats` also includes `"docked": true/false`.
 

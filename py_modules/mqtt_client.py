@@ -1,10 +1,14 @@
 import asyncio
 import json
+import os
 import re
+import sys
 
 import paho.mqtt.client as mqtt
 
 import decky
+
+import ca_certs
 
 ONLINE = "online"
 OFFLINE = "offline"
@@ -12,6 +16,18 @@ OFFLINE = "offline"
 
 def _sanitize(text: str) -> str:
     return re.sub(r"[^a-zA-Z0-9_-]", "_", text or "")
+
+
+def _ca_file(settings: dict):
+    """CA bundle to verify the broker against: the user's own file if set
+    (e.g. for a broker with a self-signed certificate), else the system one."""
+    custom = (settings.get("mqtt_ca_cert") or "").strip()
+    if custom:
+        # The plugin may run with a different HOME than the desktop user.
+        if custom == "~" or custom.startswith("~/"):
+            custom = os.path.join(decky.DECKY_USER_HOME, custom[2:])
+        return custom
+    return ca_certs.system_ca_bundle()
 
 
 class MqttManager:
@@ -25,7 +41,9 @@ class MqttManager:
         self._connected = False
         self._last_error = None
         self.has_battery = True
-        self._last_streaming = None
+        # Last value of every retained state topic (suffix -> payload), kept
+        # even while disconnected and replayed on every (re)connect.
+        self._state = {}
 
     # -- topic helpers --------------------------------------------------
     @property
@@ -62,15 +80,25 @@ class MqttManager:
         if username:
             client.username_pw_set(username, password or None)
         if self._settings.get("mqtt_use_tls"):
-            client.tls_set()
+            # Plain tls_set() relies on Python's default CA lookup, which
+            # finds nothing under Decky's bundled Python (see ca_certs), so
+            # every broker certificate would fail verification.
+            try:
+                client.tls_set(ca_certs=_ca_file(self._settings))
+            except Exception as exc:
+                decky.logger.exception("Failed to set up MQTT TLS")
+                self._last_error = f"TLS setup failed: {exc}"
+                return
 
         client.will_set(self.topic("availability"), OFFLINE, qos=1, retain=True)
         client.on_connect = self._on_connect
         client.on_disconnect = self._on_disconnect
+        client.on_connect_fail = self._on_connect_fail
         client.on_message = self._on_message
 
         self._client = client
-        port = int(self._settings.get("mqtt_port") or 1883)
+        default_port = 8883 if self._settings.get("mqtt_use_tls") else 1883
+        port = int(self._settings.get("mqtt_port") or default_port)
         try:
             # Short keepalive so the broker flags us offline quickly on suspend.
             client.connect_async(host, port, keepalive=10)
@@ -107,8 +135,23 @@ class MqttManager:
         client.subscribe(self.topic("power/set"), qos=1)
         if self._settings.get("ha_discovery"):
             self._publish_discovery()
-        if self._last_streaming is not None:
-            self.publish_streaming(self._last_streaming)
+        # Replay the last known state. Anything reported while we were
+        # offline (e.g. the running app at boot, before the broker was
+        # reachable) was only cached, and the broker would otherwise keep
+        # serving the previous session's retained values.
+        for suffix, payload in dict(self._state).items():
+            client.publish(self.topic(suffix), payload, qos=0, retain=True)
+
+    def _on_connect_fail(self, client, userdata):
+        # paho calls this from inside its `except` block while (re)connecting,
+        # so the exception that made the attempt fail is still current here.
+        # Surface it (refused, unknown host, TLS verification failed, ...)
+        # instead of leaving the panel on a bare "Disconnected".
+        exc = sys.exc_info()[1]
+        error = f"Connection failed: {exc}" if exc else "Connection failed"
+        if error != self._last_error:
+            decky.logger.warning(f"MQTT {error}")
+        self._last_error = error
 
     def _on_disconnect(self, client, userdata, rc):
         self._connected = False
@@ -119,51 +162,81 @@ class MqttManager:
     def _on_message(self, client, userdata, msg):
         if msg.topic == self.topic("power/set") and self._on_power_command:
             action = msg.payload.decode("utf-8", "ignore").strip().lower()
+            if msg.retain:
+                # The broker only sets the retain flag on delivery when it's
+                # replaying a stored message at subscribe time, i.e. a
+                # leftover from some earlier publish, not a press happening
+                # now. Acting on it would rerun the command on every
+                # (re)connect: a retained "reboot" means a boot loop. Ignore
+                # it and clear it from the broker so it doesn't come back.
+                if action:
+                    decky.logger.warning(
+                        f"Ignoring retained power command '{action}' and clearing it"
+                    )
+                    client.publish(self.topic("power/set"), "", qos=1, retain=True)
+                return
             if action in ("suspend", "shutdown", "reboot"):
                 asyncio.run_coroutine_threadsafe(self._on_power_command(action), self._loop)
 
     # -- publishing ---------------------------------------------------------
+    def _connected_client(self):
+        # Take one reference: connect()/disconnect() can swap or clear
+        # self._client from another thread between a check and the publish.
+        client = self._client
+        if client is None or not self._connected:
+            return None
+        return client
+
+    def _publish_state(self, suffix: str, payload):
+        """Publish a retained state value and remember it for _on_connect.
+
+        The value is cached even while disconnected, so nothing reported in
+        the meantime is lost.
+        """
+        self._state[suffix] = payload
+        client = self._connected_client()
+        if client is not None:
+            client.publish(self.topic(suffix), payload, qos=0, retain=True)
+
+    def _publish_event(self, suffix: str, kind: str):
+        # Events are momentary, so they're neither retained nor replayed.
+        client = self._connected_client()
+        if client is not None:
+            client.publish(
+                self.topic(suffix), json.dumps({"event_type": kind}), qos=0, retain=False
+            )
+
     def publish_offline_now(self):
         """Mark as offline immediately (called right before suspend/shutdown)."""
-        if not self._connected:
+        client = self._connected_client()
+        if client is None:
             return
-        info = self._client.publish(self.topic("availability"), OFFLINE, qos=1, retain=True)
+        info = client.publish(self.topic("availability"), OFFLINE, qos=1, retain=True)
         try:
             info.wait_for_publish(timeout=3)
         except Exception:
             pass
+
     def publish_online_now(self):
         """Mark as online again, e.g. after a power command didn't take effect."""
-        if not self._connected:
-            return
-        self._client.publish(self.topic("availability"), ONLINE, qos=1, retain=True)
+        client = self._connected_client()
+        if client is not None:
+            client.publish(self.topic("availability"), ONLINE, qos=1, retain=True)
 
     def publish_stats(self, stats: dict):
-        if not self._connected:
-            return
-        self._client.publish(self.topic("stats"), json.dumps(stats), qos=0, retain=True)
+        self._publish_state("stats", json.dumps(stats))
 
     def publish_volume(self, level: int, muted: bool):
-        if not self._connected:
-            return
-        self._client.publish(self.topic("volume/level"), str(level), qos=0, retain=True)
-        self._client.publish(self.topic("volume/muted"), "ON" if muted else "OFF", qos=0, retain=True)
+        self._publish_state("volume/level", str(level))
+        self._publish_state("volume/muted", "ON" if muted else "OFF")
 
     def publish_volume_button(self, kind: str):
         # kind: "volume_up" | "volume_down" | "mute_toggle"
-        if not self._connected:
-            return
-        self._client.publish(
-            self.topic("volume/button"), json.dumps({"event_type": kind}), qos=0, retain=False
-        )
+        self._publish_event("volume/button", kind)
 
     def publish_guide_button(self, kind: str):
         # kind: "press"
-        if not self._connected:
-            return
-        self._client.publish(
-            self.topic("guide_button"), json.dumps({"event_type": kind}), qos=0, retain=False
-        )
+        self._publish_event("guide_button", kind)
 
     def publish_streaming(self, sources: dict):
         """sources: {"steam_link": bool, "sunshine": bool}.
@@ -172,37 +245,27 @@ class MqttManager:
         TV sync blueprint keeps working unchanged; per-source state goes to
         `<base>/streaming/attributes` (JSON) and `<base>/streaming/sunshine`.
         """
-        self._last_streaming = dict(sources)
-        if not self._connected:
-            return
         steam = bool(sources.get("steam_link"))
         sunshine = bool(sources.get("sunshine"))
-        active = steam or sunshine
         source = "sunshine" if sunshine else "steam_link" if steam else "none"
-        self._client.publish(self.topic("streaming"), "ON" if active else "OFF", qos=0, retain=True)
-        self._client.publish(
-            self.topic("streaming/attributes"),
+        self._publish_state("streaming", "ON" if steam or sunshine else "OFF")
+        self._publish_state(
+            "streaming/attributes",
             json.dumps({"source": source, "steam_link": steam, "sunshine": sunshine}),
-            qos=0,
-            retain=True,
         )
-        self._client.publish(
-            self.topic("streaming/sunshine"), "ON" if sunshine else "OFF", qos=0, retain=True
-        )
+        self._publish_state("streaming/sunshine", "ON" if sunshine else "OFF")
 
     def publish_app(self, appid, name: str, art: bytes = None):
         # appid None / name "" means nothing is running.
-        if not self._connected:
-            return
-        # The cover art goes first, so it's in place by the time Home
-        # Assistant sees the app change. An empty retained payload clears it.
-        self._client.publish(self.topic("app/art"), art or b"", qos=0, retain=True)
-        payload = json.dumps({"appid": appid, "name": name or "", "art": bool(art)})
-        self._client.publish(self.topic("app"), payload, qos=0, retain=True)
+        # The cover art goes first (also when replayed on reconnect), so it's
+        # in place by the time Home Assistant sees the app change. An empty
+        # retained payload clears it.
+        self._publish_state("app/art", art or b"")
+        self._publish_state(
+            "app", json.dumps({"appid": appid, "name": name or "", "art": bool(art)})
+        )
 
     def publish_update(self, installed: str, latest: str, url: str = None):
-        if not self._connected:
-            return
         payload = {
             "installed_version": installed,
             "latest_version": latest,
@@ -210,7 +273,7 @@ class MqttManager:
         }
         if url:
             payload["release_url"] = url
-        self._client.publish(self.topic("update"), json.dumps(payload), qos=0, retain=True)
+        self._publish_state("update", json.dumps(payload))
 
     # -- Home Assistant MQTT discovery --------------------------------------
     def _discovery_topic(self, component: str, object_id: str) -> str:

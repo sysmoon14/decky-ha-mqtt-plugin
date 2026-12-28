@@ -4,3 +4,4 @@ node_modules/
 .claude/
 decky-mqtt-status.zip
 REDDIT_POST.md
+__pycache__/

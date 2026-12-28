@@ -62,6 +62,7 @@ class SunshineMonitor:
         self._base_port = parse_base_port(base_port)
         self._task = None
         self._active = False
+        self._report_stop = True
 
     @property
     def active(self) -> bool:
@@ -74,11 +75,19 @@ class SunshineMonitor:
     def set_base_port(self, value):
         self._base_port = parse_base_port(value)  # picked up on the next poll
 
+    def check_now(self) -> bool:
+        """Read the state once, without reporting it through on_change."""
+        self._active = self.video_port in bound_udp_ports()
+        return self._active
+
     def start(self):
+        self._report_stop = True
         if self._task is None:
             self._task = self._loop.create_task(self._run())
 
-    def stop(self):
+    def stop(self, report=True):
+        """report=False: stop watching without announcing that streaming ended."""
+        self._report_stop = report
         if self._task:
             self._task.cancel()
             self._task = None
@@ -115,5 +124,6 @@ class SunshineMonitor:
         except asyncio.CancelledError:
             pass
         finally:
-            # Disabled or unloaded: don't leave a stale ON behind.
-            await self._set_active(False)
+            # Disabled: don't leave a stale ON behind.
+            if self._report_stop:
+                await self._set_active(False)

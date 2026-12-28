@@ -8,23 +8,19 @@ import urllib.request
 
 import decky
 
-RELEASES_API = "https://api.github.com/repos/jjuuzzii/decky-ha-mqtt-plugin/releases/latest"
+import ca_certs
 
-# Decky's bundled Python (PyInstaller) doesn't know where SteamOS keeps its CA
-# bundle, so certificate verification fails unless we point at it explicitly.
-_CA_PATHS = (
-    "/etc/ssl/certs/ca-certificates.crt",
-    "/etc/ssl/cert.pem",
-)
+RELEASES_API = "https://api.github.com/repos/jjuuzzii/decky-ha-mqtt-plugin/releases/latest"
 
 
 def _ssl_context():
-    for path in _CA_PATHS:
-        if os.path.isfile(path):
-            try:
-                return ssl.create_default_context(cafile=path)
-            except Exception:
-                decky.logger.exception(f"Failed to load CA bundle {path}")
+    # See ca_certs: Decky's bundled Python can't find SteamOS's CA bundle.
+    path = ca_certs.system_ca_bundle()
+    if path:
+        try:
+            return ssl.create_default_context(cafile=path)
+        except Exception:
+            decky.logger.exception(f"Failed to load CA bundle {path}")
     return ssl.create_default_context()
 
 

@@ -45,8 +45,49 @@ class Plugin:
         self.loop = asyncio.get_event_loop()
         self.settings = plugin_settings.load()
 
+        # Create the MQTT manager before the first await below: the frontend
+        # can call set_running_app/set_streaming as soon as _main yields, and
+        # those need self.mqtt to exist. Constructing it doesn't connect.
+        self.mqtt = MqttManager(self.loop, self._handle_power_command)
+        self._running_app = {"appid": None, "name": ""}
+        # Streaming state per source; <base>/streaming is ON if any is active.
+        self._streaming = {"steam_link": False, "sunshine": False}
+        self.sunshine = SunshineMonitor(
+            self.loop,
+            lambda active: self._set_stream_source("sunshine", active),
+            self.settings.get("sunshine_port", 47989),
+        )
+        # A Sunshine stream outlives a plugin reload, so look before the first
+        # report: an OFF here would make Home Assistant turn the TV on while
+        # someone is playing elsewhere.
+        if self.settings.get("sunshine_enabled", True):
+            self._streaming["sunshine"] = self.sunshine.check_now()
+        # Start from a clean slate. No app or Steam Link stream is known yet;
+        # the frontend reports the real values (it re-reports the running app
+        # on load, then every change). Without this, a game or stream that was
+        # active when the machine went down stays "on" in the broker's
+        # retained state, and a stale streaming=ON also stops the TV sync
+        # blueprint from suspending the machine when the TV goes off.
+        # (If only the plugin reloads during a Steam Link stream, that reads
+        # OFF until the next Remote Play device change — the lesser evil.)
+        self.mqtt.publish_app(None, "")
+        self.mqtt.publish_streaming(self._streaming)
+
         self.ext_volume = ExternalVolumeServer(self._handle_volume_button)
         self._volume_button_last = {}
+
+        # Repair installs hit by an earlier Save & Connect bug: the panel sent
+        # back a stale volume_buttons_enabled=False, switching the flag off
+        # while the WirePlumber fragment stayed in place. On the next boot the
+        # socket never started, so Steam showed +/- buttons wired to nothing
+        # (no working volume at all). The fragment is only ever written when
+        # the user enables the feature, so treat its presence as their intent.
+        if not self.settings.get("volume_buttons_enabled") and external_volume.conf_exists():
+            decky.logger.warning(
+                "Volume-button config present but setting was off; re-enabling to match"
+            )
+            plugin_settings.save({"volume_buttons_enabled": True})
+            self.settings["volume_buttons_enabled"] = True
 
         # Do this before anything else in startup: Steam only checks once,
         # at Gamescope session start, whether the HDMI output supports
@@ -68,7 +109,6 @@ class Plugin:
             except Exception:
                 decky.logger.exception("Failed to start ExternalVolume server on boot")
 
-        self.mqtt = MqttManager(self.loop, self._handle_power_command)
         self.mqtt.has_battery = system_stats.has_battery()
         self.volume_monitor = AudioVolumeMonitor(self.loop, self._handle_volume_change)
         self.guide_button = GuideButtonMonitor(self.loop, self._handle_guide_button)
@@ -79,17 +119,9 @@ class Plugin:
         self.volume_monitor.start()
         self.guide_button.start()
 
-        # Streaming state per source; <base>/streaming is ON if any is active.
-        self._streaming = {"steam_link": False, "sunshine": False}
-        self.sunshine = SunshineMonitor(
-            self.loop,
-            lambda active: self._set_stream_source("sunshine", active),
-            self.settings.get("sunshine_port", 47989),
-        )
         if self.settings.get("sunshine_enabled", True):
             self.sunshine.start()
 
-        self._running_app = {"appid": None, "name": ""}
         self._update_cache = None
 
         self._stats_task = self.loop.create_task(self._stats_loop())
@@ -109,7 +141,8 @@ class Plugin:
         if hasattr(self, "guide_button"):
             self.guide_button.stop()
         if hasattr(self, "sunshine"):
-            self.sunshine.stop()
+            # Unloading says nothing about the stream, which carries on.
+            self.sunshine.stop(report=False)
         if hasattr(self, "ext_volume"):
             await self.ext_volume.stop()
         if hasattr(self, "mqtt"):
@@ -174,7 +207,7 @@ class Plugin:
             await self.loop.run_in_executor(None, external_volume.restart_wireplumber)
         self.volume_monitor.kick()
         # Force a clean MQTT reconnect; on_connect republishes availability,
-        # discovery and retained state.
+        # discovery and the last known state (app, streaming, volume, ...).
         self.mqtt.connect(self.settings)
 
     async def _handle_volume_change(self, level: int, muted: bool):
@@ -276,6 +309,13 @@ class Plugin:
         return self.settings
 
     async def save_settings(self, settings: dict) -> dict:
+        # volume_buttons_enabled is owned by volume_buttons_set(). The panel
+        # sends back the whole settings object it loaded when it opened, so
+        # accepting the flag here would overwrite a toggle made earlier in the
+        # same panel visit with that stale copy.
+        settings = {
+            k: v for k, v in (settings or {}).items() if k != "volume_buttons_enabled"
+        }
         plugin_settings.save(settings)
         self.settings = plugin_settings.load()
         self.mqtt.connect(self.settings)
