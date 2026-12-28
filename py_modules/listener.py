@@ -1,12 +1,13 @@
-"""A very small HTTP server on the home network, for Harbour (the TV) and for the games' own commands.
+"""A very small HTTPS server on the home network, for Harbour (the TV).
 
-Nothing here can change the PC by itself: whoever has the key can read the games list and its pictures; starting and
-closing games only works from this machine; and pairing needs a press on this PC. Every request needs the X-Harbour header, which a web page can't send to another site by itself.
+It shows the same certificate as Rubylight, and lets in who Rubylight lets in: a device that is paired there proves itself
+here with the certificate it paired with, and one that is taken off there is out here too. A device that isn't paired can
+only say hello and ask to be. Nothing here can change the PC by itself: pairing needs a press on it.
 """
 
 import asyncio
-import hmac
 import json
+import ssl
 
 import decky
 
@@ -14,6 +15,7 @@ PORT = 47995
 _MOST_HEAD, _MOST_BODY = 16 * 1024, 4 * 1024
 _MOST_LINES = 40  # at once
 _IDLE = 30
+_GREETING = 10  # for the TLS handshake
 
 
 class Refused(Exception):
@@ -25,13 +27,8 @@ class Refused(Exception):
 
 
 class Request:
-    def __init__(self, method, path, query, headers, body, address, writer, reader):
-        self.method, self.path, self.query, self.headers = method, path, query, headers
-        self.body, self.address, self.reader, self.writer = body, address, reader, writer
-
-    @property
-    def local(self) -> bool:
-        return self.address in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+    def __init__(self, method, path, headers, body, address, reader):
+        self.method, self.path, self.headers, self.body, self.address, self._reader = method, path, headers, body, address, reader
 
     def json(self) -> dict:
         try:
@@ -44,36 +41,19 @@ class Request:
 
     async def gone(self):
         """Returns once the other side has hung up."""
-        while await self.reader.read(1024):
-            pass
-
-    async def hold(self, over: asyncio.Event, beat: float = 15):
-        """Answers "yes", then keeps the line open until `over`. True if it was, False if the other side hung up first."""
-        self.writer.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
-        gone, done = asyncio.ensure_future(self.gone()), asyncio.ensure_future(over.wait())
         try:
-            while not done.done() and not gone.done():
-                await self.writer.drain()
-                await asyncio.wait((gone, done), timeout=beat, return_when=asyncio.FIRST_COMPLETED)
-                if not done.done() and not gone.done():
-                    self.writer.write(b"1\r\n.\r\n")  # finds out about a line that died without a word
-            if done.done():
-                self.writer.write(b"0\r\n\r\n")
-                await self.writer.drain()
-                return True
+            while await self._reader.read(1024):
+                pass
         except OSError:
             pass
-        finally:
-            gone.cancel()
-            done.cancel()
-        return False
 
 
 class Listener:
-    """routes: {(method, first part of the path): (coroutine(request, rest of the path), "key" | "local" | "open")}."""
+    """routes: {(method, first part of the path): (coroutine(request, rest of the path), "paired" | "anyone")}.
+    host: rubylight.Host, or what stands in for it."""
 
-    def __init__(self, routes: dict, key, port: int = PORT):
-        self._routes, self._key, self._port = routes, key, port
+    def __init__(self, routes: dict, host, port: int = PORT):
+        self._routes, self._host, self._port = routes, host, port
         self._server = None
         self._lines = set()
         self.error = ""
@@ -86,7 +66,15 @@ class Listener:
         if self._server is not None:
             return
         try:
-            self._server = await asyncio.start_server(self._line, None, self._port, limit=_MOST_HEAD, reuse_address=True)
+            context = self._host.context()
+        except (OSError, ssl.SSLError):
+            self.error = "Rubylight has no certificate yet: start it once, then switch this off and on"
+            decky.logger.error(f"Games: {self.error}")
+            return
+        try:
+            self._server = await asyncio.start_server(
+                self._line, None, self._port, limit=_MOST_HEAD, reuse_address=True, ssl=context, ssl_handshake_timeout=_GREETING
+            )
             self.error = ""
             decky.logger.info(f"Games: listening on port {self._port}")
         except OSError as exc:
@@ -98,9 +86,10 @@ class Listener:
         if server is None:
             return
         server.close()
-        for task in list(self._lines):
+        lines = list(self._lines)
+        for task in lines:
             task.cancel()
-        await asyncio.gather(*self._lines, return_exceptions=True)
+        await asyncio.gather(*lines, return_exceptions=True)
 
     async def _line(self, reader, writer):
         task = asyncio.current_task()
@@ -133,12 +122,11 @@ class Listener:
             await self._answer(writer, Refused(413), False)
             return False
         body = await asyncio.wait_for(reader.readexactly(size), _IDLE) if size else b""
-        path, _, query = target.partition("?")
+        path = target.partition("?")[0]
         keep = version == "HTTP/1.1" and headers.get("connection", "").lower() != "close"
-        request = Request(method, path, dict(p.partition("=")[::2] for p in query.split("&") if p), headers, body,
-                          (writer.get_extra_info("peername") or ("",))[0], writer, reader)
+        request = Request(method, path, headers, body, (writer.get_extra_info("peername") or ("",))[0], reader)
         try:
-            answer = await self._handle(request)
+            answer = await self._handle(request, writer.get_extra_info("ssl_object"))
         except Refused as no:
             answer = no
         except (asyncio.CancelledError, OSError):
@@ -146,21 +134,17 @@ class Listener:
         except Exception:
             decky.logger.exception(f"Games: {method} {path} failed")
             answer = Refused(500)
-        if answer is None:
-            return False  # it has answered for itself, and the line is done
         await self._answer(writer, answer, keep)
         return keep
 
-    async def _handle(self, request):
+    async def _handle(self, request, tls):
         _, _, rest = request.path.partition("/")
         first, _, rest = rest.partition("/")
         found = self._routes.get((request.method, first))
-        if found is None or "x-harbour" not in request.headers:
+        if found is None or "x-harbour" not in request.headers:  # a web page can't send that by itself
             raise Refused(404)
         work, who = found
-        if who == "local" and not request.local:
-            raise Refused(403)
-        if who == "key" and not hmac.compare_digest(request.headers["x-harbour"].encode(), self._key().encode()):
+        if who != "anyone" and not self._host.knows(tls.getpeercert(binary_form=True)):
             raise Refused(401)
         return await work(request, rest)
 

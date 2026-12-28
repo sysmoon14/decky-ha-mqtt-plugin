@@ -238,14 +238,12 @@ class MqttManager:
         # kind: "press"
         self._publish_event("guide_button", kind)
 
-    def publish_streaming(self, sources: dict, virtual_display: bool = False):
+    def publish_streaming(self, sources: dict):
         """sources: {"steam_link": bool, "sunshine": bool}.
 
         `<base>/streaming` stays the combined "anything streaming" flag so the
         TV sync blueprint keeps working unchanged; per-source state goes to
         `<base>/streaming/attributes` (JSON) and `<base>/streaming/sunshine`.
-        virtual_display: Sunshine streams a virtual display, so the real screen
-        is dark; otherwise it shows the same picture as the stream.
         """
         steam = bool(sources.get("steam_link"))
         sunshine = bool(sources.get("sunshine"))
@@ -253,12 +251,7 @@ class MqttManager:
         self._publish_state("streaming", "ON" if steam or sunshine else "OFF")
         self._publish_state(
             "streaming/attributes",
-            json.dumps({
-                "source": source,
-                "steam_link": steam,
-                "sunshine": sunshine,
-                "virtual_display": sunshine and bool(virtual_display),
-            }),
+            json.dumps({"source": source, "steam_link": steam, "sunshine": sunshine}),
         )
         self._publish_state("streaming/sunshine", "ON" if sunshine else "OFF")
 

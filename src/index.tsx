@@ -19,7 +19,7 @@ import {
 } from "@decky/api";
 import { useEffect, useState } from "react";
 import { FaVolumeUp } from "react-icons/fa";
-import { GamesState, gamesSet, gamesState, startGames } from "./games";
+import { GamesState, gamesPairing, gamesSet, gamesState, startGames } from "./games";
 
 interface Settings {
   mqtt_host: string;
@@ -43,17 +43,6 @@ interface StreamingState {
   sunshine: boolean;
   sunshine_enabled?: boolean;
   sunshine_video_port?: number;
-}
-
-interface VirtualDisplay {
-  installed: boolean;
-  available: boolean;
-  phase?: "idle" | "active" | "returning";
-  width?: number;
-  height?: number;
-  refresh?: number;
-  hdr?: boolean;
-  standby?: boolean;
 }
 
 interface ConnectionStatus {
@@ -114,11 +103,6 @@ const getStreamingState = callable<[], StreamingState>("get_streaming_state");
 const sunshineConfigure = callable<[enabled: boolean, port: number], StreamingState>(
   "sunshine_configure"
 );
-const virtualDisplayStatus = callable<[], VirtualDisplay>("virtual_display_status");
-const virtualDisplayRelease = callable<[], VirtualDisplay>("virtual_display_release");
-const virtualDisplayStandby = callable<[enabled: boolean], VirtualDisplay>(
-  "virtual_display_standby"
-);
 const powerAck = callable<[action: string, ok: boolean, error: string], void>("power_ack");
 
 // Steam's own power calls, the same ones its power menu uses. Unlike
@@ -129,18 +113,10 @@ const STEAM_POWER_CALLS: Record<string, string> = {
   reboot: "RestartPC",
 };
 
-function virtualDisplayText(d: VirtualDisplay): string {
-  if (!d.available) return "Not running";
-  const mode = `${d.width}×${d.height} at ${d.refresh} Hz${d.hdr ? ", HDR" : ""}`;
-  if (d.phase === "active") return `On: ${mode}`;
-  if (d.phase === "returning") return "Waiting for the TV";
-  return "Ready";
-}
-
 function gamesText(g: GamesState): string {
   if (g.trouble) return g.trouble;
   if (!g.library) return "Reading Steam's library…";
-  return `${g.listed} ready to play, ${g.library} in your library`;
+  return `${g.library} in your library, ${g.installed} of them installed`;
 }
 
 function Content() {
@@ -156,7 +132,6 @@ function Content() {
   const [saving, setSaving] = useState(false);
   const [runningAppName, setRunningAppName] = useState<string>("");
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
-  const [display, setDisplay] = useState<VirtualDisplay | null>(null);
   const [games, setGames] = useState<GamesState | null>(null);
   const [streaming, setStreaming] = useState<StreamingState>({
     steam_link: false,
@@ -202,14 +177,12 @@ function Content() {
     gamesState().then(setGames).catch(() => {});
     const gamesListener = addEventListener<[state: GamesState]>("games_changed", setGames);
 
-    virtualDisplayStatus().then(setDisplay).catch(() => {});
     setRunningAppName((Router.MainRunningApp as any)?.display_name ?? "");
     checkUpdate().then(setUpdate).catch(() => {});
 
     const poll = setInterval(() => {
       getConnectionStatus().then(setStatus);
       getStreamingState().then(setStreaming).catch(() => {});
-      virtualDisplayStatus().then(setDisplay).catch(() => {});
       setRunningAppName((Router.MainRunningApp as any)?.display_name ?? "");
     }, 10000);
 
@@ -262,17 +235,8 @@ function Content() {
     const state = await sunshineConfigure(enabled, port);
     setStreaming(state);
     toaster.toast({
-      title: "Sunshine",
-      body: enabled ? "Sunshine detection enabled." : "Sunshine detection disabled.",
-    });
-  };
-
-  const changeDisplay = async (change: Promise<VirtualDisplay>, done: string) => {
-    const state = await change;
-    setDisplay(state);
-    toaster.toast({
-      title: "Virtual display",
-      body: state.available ? done : "The service didn't answer. Nothing was changed.",
+      title: "Moonlight",
+      body: enabled ? "Stream detection enabled." : "Stream detection disabled.",
     });
   };
 
@@ -436,7 +400,7 @@ function Content() {
           <Field label="Steam Link streaming">{streaming.steam_link ? "Yes" : "No"}</Field>
         </PanelSectionRow>
         <PanelSectionRow>
-          <Field label="Sunshine streaming">
+          <Field label="Moonlight streaming">
             {settings.sunshine_enabled ? (streaming.sunshine ? "Yes" : "No") : "Off"}
           </Field>
         </PanelSectionRow>
@@ -447,11 +411,11 @@ function Content() {
         )}
       </PanelSection>
 
-      <PanelSection title="Sunshine / Moonlight">
+      <PanelSection title="Moonlight">
         <PanelSectionRow>
           <ToggleField
-            label="Detect Sunshine streams"
-            description="Reports a Moonlight session via the Streaming sensor. Works with native, Flatpak and Decky Sunshine installs, no setup needed"
+            label="Detect Moonlight streams"
+            description="Reports a Moonlight session via the Streaming sensor. Works with Rubylight and every kind of Sunshine install, no sign-in needed"
             checked={settings.sunshine_enabled}
             onChange={(value) => applySunshine(value, settings.sunshine_port)}
           />
@@ -460,8 +424,8 @@ function Content() {
           <>
             <PanelSectionRow>
               <TextField
-                label="Sunshine port"
-                description="Only change this if you changed Sunshine's port setting (default 47989)"
+                label="Port"
+                description="The port setting of Rubylight or Sunshine. Usually 47989"
                 value={String(settings.sunshine_port)}
                 onChange={(e) =>
                   updateSetting("sunshine_port", Number(e.target.value) || 47989)
@@ -481,11 +445,11 @@ function Content() {
       </PanelSection>
 
       {games && (
-        <PanelSection title="Games">
+        <PanelSection title="Harbour">
           <PanelSectionRow>
             <ToggleField
-              label="Steam games in Moonlight"
-              description="Puts your installed games, non-Steam ones too, in Sunshine's list with their covers, and shows Harbour your whole library. Hidden games stay hidden"
+              label="Show my games on the TV"
+              description="Lets Harbour on a paired TV see your whole Steam library with its pictures, non-Steam games too. Hidden games stay hidden"
               checked={games.enabled}
               onChange={(value) => {
                 setGames({ ...games, enabled: value });
@@ -498,47 +462,18 @@ function Content() {
               <Field label="Status">{gamesText(games)}</Field>
             </PanelSectionRow>
           )}
-          {games.enabled && !games.signed_in && (
+          {games.enabled && games.can_pair && (
             <PanelSectionRow>
-              <Field label="Pairing">
-                Sign in once in the Decky Sunshine panel to let new TVs in with one press
-              </Field>
+              <ToggleField
+                label="Pair a new TV with one press"
+                description="Asks here when a TV with Harbour wants in, instead of you typing its number. Uses the sign-in for Rubylight's page that is saved on this PC"
+                checked={games.pairing}
+                onChange={(value) => {
+                  setGames({ ...games, pairing: value });
+                  gamesPairing(value).then(setGames).catch(() => {});
+                }}
+              />
             </PanelSectionRow>
-          )}
-        </PanelSection>
-      )}
-
-      {display?.installed && (
-        <PanelSection title="Virtual display">
-          <PanelSectionRow>
-            <Field label="Status">{virtualDisplayText(display)}</Field>
-          </PanelSectionRow>
-          {display.available && (
-            <>
-              <PanelSectionRow>
-                <ToggleField
-                  label="Stream with the TV off"
-                  description="Keeps a virtual screen ready while no real one is found, so Moonlight can still connect and use HDR"
-                  checked={!!display.standby}
-                  onChange={(value) =>
-                    changeDisplay(
-                      virtualDisplayStandby(value),
-                      value ? "Ready to stream with the TV off." : "Streaming needs the TV on."
-                    )
-                  }
-                />
-              </PanelSectionRow>
-              {display.phase === "active" && (
-                <PanelSectionRow>
-                  <ButtonItem
-                    layout="below"
-                    onClick={() => changeDisplay(virtualDisplayRelease(), "The picture is going back to the TV.")}
-                  >
-                    End stream, use the TV
-                  </ButtonItem>
-                </PanelSectionRow>
-              )}
-            </>
           )}
         </PanelSection>
       )}

@@ -10,7 +10,6 @@ import external_volume
 import plugin_settings
 import system_stats
 import update_check
-import virtual_display
 from audio_volume import AudioVolumeMonitor
 from external_volume import ExternalVolumeServer
 from games import Games
@@ -42,7 +41,7 @@ _VOLUME_BUTTON_DEBOUNCE_SECONDS = 0.4
 
 # Changed only by their own switches. The panel sends back every setting it loaded when it opened, so taking these from
 # there would undo a switch made earlier in the same visit.
-_OWN_SETTINGS = ("volume_buttons_enabled", "games_enabled", "harbour_key")
+_OWN_SETTINGS = ("volume_buttons_enabled", "games_enabled", "games_pairing")
 
 
 class Plugin:
@@ -59,7 +58,6 @@ class Plugin:
         self._running_app = {"appid": None, "name": ""}
         # Streaming state per source; <base>/streaming is ON if any is active.
         self._streaming = {"steam_link": False, "sunshine": False}
-        self._on_virtual_display = False
         self.sunshine = SunshineMonitor(
             self.loop,
             lambda active: self._set_stream_source("sunshine", active),
@@ -127,8 +125,6 @@ class Plugin:
         self.volume_monitor.start()
         self.guide_button.start()
 
-        if self._streaming["sunshine"]:
-            await self._set_stream_source("sunshine", True)  # adds which screen it uses
         if self.settings.get("sunshine_enabled", True):
             self.sunshine.start()
 
@@ -164,8 +160,6 @@ class Plugin:
 
     async def _uninstall(self):
         external_volume.remove_conf()
-        if hasattr(self, "games") and self.games.enabled:
-            await self.games.turn(False)  # Sunshine's games would start nothing without us
         await self._unload()
 
     async def _migration(self):
@@ -321,7 +315,7 @@ class Plugin:
 
     # -- MQTT / general settings, callable from the frontend ----------------
     async def get_settings(self) -> dict:
-        return {k: v for k, v in self.settings.items() if k != "harbour_key"}
+        return self.settings
 
     async def save_settings(self, settings: dict) -> dict:
         settings = {k: v for k, v in (settings or {}).items() if k not in _OWN_SETTINGS}
@@ -329,7 +323,7 @@ class Plugin:
         self.settings = plugin_settings.load()
         self.mqtt.connect(self.settings)
         self._apply_sunshine_settings()
-        return await self.get_settings()
+        return self.settings
 
     def _apply_sunshine_settings(self):
         self.sunshine.set_base_port(self.settings.get("sunshine_port", 47989))
@@ -375,14 +369,7 @@ class Plugin:
 
     async def _set_stream_source(self, source: str, active: bool):
         self._streaming[source] = bool(active)
-        # Sunshine only starts streaming once the virtual display is up, so the
-        # service's answer is already the right one here.
-        if source == "sunshine":
-            state = await virtual_display.ask() if active else {}
-            if self._streaming["sunshine"] != active:
-                return  # it stopped or started again while we asked
-            self._on_virtual_display = state.get("phase") == "active"
-        self.mqtt.publish_streaming(self._streaming, self._on_virtual_display)
+        self.mqtt.publish_streaming(self._streaming)
         await decky.emit("streaming_changed", dict(self._streaming))
 
     async def sunshine_configure(self, enabled: bool, port=47989) -> dict:
@@ -399,17 +386,6 @@ class Plugin:
             "sunshine_video_port": self.sunshine.video_port,
         }
 
-    # -- virtual display service, callable from the frontend ----------------
-    async def virtual_display_status(self) -> dict:
-        return await virtual_display.ask()
-
-    async def virtual_display_release(self) -> dict:
-        """End the stream on the virtual display and give the real screen back."""
-        return await virtual_display.ask("release")
-
-    async def virtual_display_standby(self, enabled: bool) -> dict:
-        return await virtual_display.ask(f"standby {'on' if enabled else 'off'}")
-
     # -- games (games.py), callable from the frontend -----------------------
     async def games_state(self) -> dict:
         return self.games.state()
@@ -418,14 +394,12 @@ class Plugin:
         await self.games.turn(enabled)
         return self.games.state()
 
+    async def games_pairing(self, enabled: bool) -> dict:
+        await self.games.turn_pairing(enabled)
+        return self.games.state()
+
     async def games_library(self, games: list) -> None:
         await self.games.set_library(games)
-
-    async def games_pending(self) -> list:
-        return self.games.pending()
-
-    async def game_over(self, game_id: str, why: str = "") -> None:
-        await self.games.game_over(game_id, why)
 
     async def games_answer(self, token: str, value=None) -> None:
         await self.games.answer(token, value)

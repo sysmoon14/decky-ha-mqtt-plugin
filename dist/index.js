@@ -87,14 +87,12 @@ function FaVolumeUp (props) {
 
 const gamesState = callable("games_state");
 const gamesSet = callable("games_set");
+const gamesPairing = callable("games_pairing");
 const sendLibrary = callable("games_library");
-const pending = callable("games_pending");
-const gameOver = callable("game_over");
 const answer = callable("games_answer");
 const SHORTCUT = 1073741824; // a non-Steam game
 const KINDS = [1, 8, 65536, SHORTCUT]; // games, demos, betas
 const COUCH = [24, 37, 39]; // store categories: shared/split screen, split screen versus and co-op
-const PLAYED_FROM_LIBRARY = 100;
 // Some of Steam's fields throw until they are filled in.
 function get(f) {
     try {
@@ -130,7 +128,6 @@ function readLibrary() {
     // always in the same order, so that the backend can tell when something changed
     return games.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 }
-const running = (app) => (DFL.Router.RunningApps ?? []).some((a) => Number(a?.appid) === app);
 function Ask({ name, pin, done, closeModal }) {
     return (SP_JSX.jsx(DFL.ConfirmModal, { strTitle: `Let ${name} play games from this PC?`, strDescription: `${name} shows the number ${pin}. Only say yes if you are setting it up now: it will see this PC's games and screen, and can control it.`, strOKButtonText: "Let it in", strCancelButtonText: "Not now", onOK: () => done(true), onCancel: () => done(false), closeModal: closeModal }));
 }
@@ -160,65 +157,6 @@ function startGames() {
         soon = later(ms, report);
     };
     const again = setInterval(report, 15 * 60 * 1000);
-    // -- playing --
-    const watched = new Map(); // game id -> its watcher
-    const starting = new Map(); // Steam's number for a launch in progress -> game id
-    const unwatch = (id) => {
-        clearInterval(watched.get(id));
-        watched.delete(id);
-    };
-    /** Tells the backend when the game is over: gone for a moment after it ran, or it never came. */
-    const watch = (id, app) => {
-        unwatch(id);
-        let seen = false;
-        let since = Date.now(); // it was last there, or something was still happening
-        watched.set(id, setInterval(() => {
-            if (running(app)) {
-                seen = true;
-                since = Date.now();
-            }
-            else if ([...starting.values()].includes(id)) {
-                since = Date.now(); // updating, or making shaders ready
-            }
-            if (Date.now() - since < (seen ? 4000 : 60000))
-                return;
-            unwatch(id);
-            quiet(gameOver(id, seen ? "" : "it never started"));
-            reportSoon();
-        }, 1000));
-    };
-    const play = (id, app) => {
-        watch(id, app);
-        if (running(app)) {
-            get(() => SteamClient.Apps.RaiseWindowForGame(id));
-            return;
-        }
-        try {
-            SteamClient.Apps.RunGame(id, "", -1, PLAYED_FROM_LIBRARY);
-        }
-        catch (e) {
-            unwatch(id);
-            quiet(gameOver(id, String(e)));
-        }
-    };
-    const close = (id, app) => {
-        unwatch(id);
-        // Still starting? Then it goes as soon as it is there.
-        const until = Date.now() + 60000;
-        const end = () => {
-            if (watched.has(id))
-                return; // it was asked for again
-            if (running(app))
-                SteamClient.Apps.TerminateApp(id, false);
-            else if ([...starting.values()].includes(id)) {
-                get(() => SteamClient.Apps.CancelLaunch(id));
-                if (Date.now() < until)
-                    later(1000, end);
-            }
-        };
-        end();
-        reportSoon();
-    };
     // -- what a game is about --
     const about = (token, app, tries = 0) => {
         // The first look has Steam fetch it.
@@ -264,8 +202,6 @@ function startGames() {
     const listeners = [
         ["games_read", addEventListener("games_read", () => { enabled = true; report(); })],
         ["games_changed", addEventListener("games_changed", (s) => { enabled = s.enabled; })],
-        ["game_play", addEventListener("game_play", play)],
-        ["game_close", addEventListener("game_close", close)],
         ["game_about", addEventListener("game_about", (t, app) => about(t, app))],
         ["pair_ask", addEventListener("pair_ask", ask)],
         ["pair_over", addEventListener("pair_over", () => question?.Close?.())],
@@ -273,31 +209,18 @@ function startGames() {
                 toaster.toast({ title: "That didn't work", body: why });
             })],
     ];
-    const hooks = [
-        get(() => SteamClient.Apps.RegisterForGameActionStart((action, id, what) => {
-            if (what === "LaunchApp")
-                starting.set(action, String(id));
-        })),
-        get(() => SteamClient.Apps.RegisterForGameActionEnd((action) => void starting.delete(action))),
-        // something was installed, removed or played
-        get(() => SteamClient.Apps.RegisterForAppOverviewChanges(() => reportSoon())),
-    ];
+    // something was installed, removed or played
+    const hook = get(() => SteamClient.Apps.RegisterForAppOverviewChanges(() => reportSoon()));
     // Steam fills its library in over the first few seconds.
     const begin = (tries = 0) => {
         if (!readLibrary().length && tries < 60) {
             later(2000, () => begin(tries + 1));
             return;
         }
-        quiet(gamesState().then(async (s) => {
+        quiet(gamesState().then((s) => {
             enabled = s.enabled;
-            if (!enabled)
-                return;
             report();
             reportSoon(30000);
-            // Steam's interface was restarted while somebody was playing, or a stream was quicker than us.
-            for (const [id, app] of await pending())
-                if (!watched.has(id))
-                    play(id, app);
         }));
     };
     begin();
@@ -305,9 +228,8 @@ function startGames() {
         stopped = true;
         clearInterval(again);
         timers.forEach(clearTimeout);
-        [...watched.keys()].forEach(unwatch);
         listeners.forEach(([name, listener]) => removeEventListener(name, listener));
-        hooks.forEach((h) => h?.unregister?.());
+        hook?.unregister?.();
         question?.Close?.();
     };
 }
@@ -325,9 +247,6 @@ const checkUpdate = callable("check_update");
 const reportStreaming = callable("set_streaming");
 const getStreamingState = callable("get_streaming_state");
 const sunshineConfigure = callable("sunshine_configure");
-const virtualDisplayStatus = callable("virtual_display_status");
-const virtualDisplayRelease = callable("virtual_display_release");
-const virtualDisplayStandby = callable("virtual_display_standby");
 const powerAck = callable("power_ack");
 // Steam's own power calls, the same ones its power menu uses. Unlike
 // `systemctl suspend` from the plugin backend, these need no polkit rule.
@@ -336,22 +255,12 @@ const STEAM_POWER_CALLS = {
     shutdown: "ShutdownPC",
     reboot: "RestartPC",
 };
-function virtualDisplayText(d) {
-    if (!d.available)
-        return "Not running";
-    const mode = `${d.width}×${d.height} at ${d.refresh} Hz${d.hdr ? ", HDR" : ""}`;
-    if (d.phase === "active")
-        return `On: ${mode}`;
-    if (d.phase === "returning")
-        return "Waiting for the TV";
-    return "Ready";
-}
 function gamesText(g) {
     if (g.trouble)
         return g.trouble;
     if (!g.library)
         return "Reading Steam's library…";
-    return `${g.listed} ready to play, ${g.library} in your library`;
+    return `${g.library} in your library, ${g.installed} of them installed`;
 }
 function Content() {
     const [settings, setSettings] = SP_REACT.useState(null);
@@ -366,7 +275,6 @@ function Content() {
     const [saving, setSaving] = SP_REACT.useState(false);
     const [runningAppName, setRunningAppName] = SP_REACT.useState("");
     const [update, setUpdate] = SP_REACT.useState(null);
-    const [display, setDisplay] = SP_REACT.useState(null);
     const [games, setGames] = SP_REACT.useState(null);
     const [streaming, setStreaming] = SP_REACT.useState({
         steam_link: false,
@@ -402,13 +310,11 @@ function Content() {
         });
         gamesState().then(setGames).catch(() => { });
         const gamesListener = addEventListener("games_changed", setGames);
-        virtualDisplayStatus().then(setDisplay).catch(() => { });
         setRunningAppName(DFL.Router.MainRunningApp?.display_name ?? "");
         checkUpdate().then(setUpdate).catch(() => { });
         const poll = setInterval(() => {
             getConnectionStatus().then(setStatus);
             getStreamingState().then(setStreaming).catch(() => { });
-            virtualDisplayStatus().then(setDisplay).catch(() => { });
             setRunningAppName(DFL.Router.MainRunningApp?.display_name ?? "");
         }, 10000);
         return () => {
@@ -458,16 +364,8 @@ function Content() {
         const state = await sunshineConfigure(enabled, port);
         setStreaming(state);
         toaster.toast({
-            title: "Sunshine",
-            body: enabled ? "Sunshine detection enabled." : "Sunshine detection disabled.",
-        });
-    };
-    const changeDisplay = async (change, done) => {
-        const state = await change;
-        setDisplay(state);
-        toaster.toast({
-            title: "Virtual display",
-            body: state.available ? done : "The service didn't answer. Nothing was changed.",
+            title: "Moonlight",
+            body: enabled ? "Stream detection enabled." : "Stream detection disabled.",
         });
     };
     const handleWireplumberRestart = async () => {
@@ -484,10 +382,13 @@ function Content() {
                                     updateSetting("mqtt_port", 8883);
                                 if (!value && settings.mqtt_port === 8883)
                                     updateSetting("mqtt_port", 1883);
-                            } }) }), settings.mqtt_use_tls && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.TextField, { label: "CA certificate (optional)", description: "Path to a PEM file, e.g. for a broker with a self-signed certificate. Leave empty to use the system certificates.", value: settings.mqtt_ca_cert ?? "", onChange: (e) => updateSetting("mqtt_ca_cert", e.target.value) }) })), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ButtonItem, { layout: "below", onClick: handleSave, disabled: saving, children: saving ? "Saving…" : "Save & Connect" }) })] }), SP_JSX.jsxs(DFL.PanelSection, { title: "Publishing", children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.TextField, { label: "Base topic", description: "All topics start with this prefix \u2014 remember it for automations", value: settings.mqtt_base_topic, onChange: (e) => updateSetting("mqtt_base_topic", e.target.value) }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.TextField, { label: "Device name (Home Assistant)", value: settings.device_name, onChange: (e) => updateSetting("device_name", e.target.value) }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.SliderField, { label: "Interval (seconds)", value: settings.publish_interval, min: 5, max: 120, step: 5, showValue: true, onChange: (value) => updateSetting("publish_interval", value) }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: "Home Assistant discovery", description: "Automatically creates sensors and buttons in Home Assistant", checked: settings.ha_discovery, onChange: (value) => updateSetting("ha_discovery", value) }) })] }), SP_JSX.jsxs(DFL.PanelSection, { title: "Live Status", children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Volume", children: volume === null ? "n/a" : `${volume}%${muted ? " (muted)" : ""}` }) }), stats && (SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "CPU", children: `${stats.cpu_percent}%` }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "RAM", children: `${stats.mem_percent}%` }) }), stats.gpu_busy_percent !== null && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "GPU", children: `${stats.gpu_busy_percent}%` }) })), stats.battery_percent !== null && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Battery", children: `${stats.battery_percent}%${stats.battery_charging ? " (charging)" : ""}` }) })), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Docked", children: stats.docked ? "Yes" : "No" }) })] })), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Running app", children: runningAppName || "—" }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Steam Link streaming", children: streaming.steam_link ? "Yes" : "No" }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Sunshine streaming", children: settings.sunshine_enabled ? (streaming.sunshine ? "Yes" : "No") : "Off" }) }), lastGuideButton && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Last Guide press", children: lastGuideButton }) }))] }), SP_JSX.jsxs(DFL.PanelSection, { title: "Sunshine / Moonlight", children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: "Detect Sunshine streams", description: "Reports a Moonlight session via the Streaming sensor. Works with native, Flatpak and Decky Sunshine installs, no setup needed", checked: settings.sunshine_enabled, onChange: (value) => applySunshine(value, settings.sunshine_port) }) }), settings.sunshine_enabled && (SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.TextField, { label: "Sunshine port", description: "Only change this if you changed Sunshine's port setting (default 47989)", value: String(settings.sunshine_port), onChange: (e) => updateSetting("sunshine_port", Number(e.target.value) || 47989) }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ButtonItem, { layout: "below", onClick: () => applySunshine(true, settings.sunshine_port), children: "Apply port" }) })] }))] }), games && (SP_JSX.jsxs(DFL.PanelSection, { title: "Games", children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: "Steam games in Moonlight", description: "Puts your installed games, non-Steam ones too, in Sunshine's list with their covers, and shows Harbour your whole library. Hidden games stay hidden", checked: games.enabled, onChange: (value) => {
+                            } }) }), settings.mqtt_use_tls && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.TextField, { label: "CA certificate (optional)", description: "Path to a PEM file, e.g. for a broker with a self-signed certificate. Leave empty to use the system certificates.", value: settings.mqtt_ca_cert ?? "", onChange: (e) => updateSetting("mqtt_ca_cert", e.target.value) }) })), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ButtonItem, { layout: "below", onClick: handleSave, disabled: saving, children: saving ? "Saving…" : "Save & Connect" }) })] }), SP_JSX.jsxs(DFL.PanelSection, { title: "Publishing", children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.TextField, { label: "Base topic", description: "All topics start with this prefix \u2014 remember it for automations", value: settings.mqtt_base_topic, onChange: (e) => updateSetting("mqtt_base_topic", e.target.value) }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.TextField, { label: "Device name (Home Assistant)", value: settings.device_name, onChange: (e) => updateSetting("device_name", e.target.value) }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.SliderField, { label: "Interval (seconds)", value: settings.publish_interval, min: 5, max: 120, step: 5, showValue: true, onChange: (value) => updateSetting("publish_interval", value) }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: "Home Assistant discovery", description: "Automatically creates sensors and buttons in Home Assistant", checked: settings.ha_discovery, onChange: (value) => updateSetting("ha_discovery", value) }) })] }), SP_JSX.jsxs(DFL.PanelSection, { title: "Live Status", children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Volume", children: volume === null ? "n/a" : `${volume}%${muted ? " (muted)" : ""}` }) }), stats && (SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "CPU", children: `${stats.cpu_percent}%` }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "RAM", children: `${stats.mem_percent}%` }) }), stats.gpu_busy_percent !== null && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "GPU", children: `${stats.gpu_busy_percent}%` }) })), stats.battery_percent !== null && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Battery", children: `${stats.battery_percent}%${stats.battery_charging ? " (charging)" : ""}` }) })), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Docked", children: stats.docked ? "Yes" : "No" }) })] })), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Running app", children: runningAppName || "—" }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Steam Link streaming", children: streaming.steam_link ? "Yes" : "No" }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Moonlight streaming", children: settings.sunshine_enabled ? (streaming.sunshine ? "Yes" : "No") : "Off" }) }), lastGuideButton && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Last Guide press", children: lastGuideButton }) }))] }), SP_JSX.jsxs(DFL.PanelSection, { title: "Moonlight", children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: "Detect Moonlight streams", description: "Reports a Moonlight session via the Streaming sensor. Works with Rubylight and every kind of Sunshine install, no sign-in needed", checked: settings.sunshine_enabled, onChange: (value) => applySunshine(value, settings.sunshine_port) }) }), settings.sunshine_enabled && (SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.TextField, { label: "Port", description: "The port setting of Rubylight or Sunshine. Usually 47989", value: String(settings.sunshine_port), onChange: (e) => updateSetting("sunshine_port", Number(e.target.value) || 47989) }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ButtonItem, { layout: "below", onClick: () => applySunshine(true, settings.sunshine_port), children: "Apply port" }) })] }))] }), games && (SP_JSX.jsxs(DFL.PanelSection, { title: "Harbour", children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: "Show my games on the TV", description: "Lets Harbour on a paired TV see your whole Steam library with its pictures, non-Steam games too. Hidden games stay hidden", checked: games.enabled, onChange: (value) => {
                                 setGames({ ...games, enabled: value });
                                 gamesSet(value).then(setGames).catch(() => { });
-                            } }) }), games.enabled && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Status", children: gamesText(games) }) })), games.enabled && !games.signed_in && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Pairing", children: "Sign in once in the Decky Sunshine panel to let new TVs in with one press" }) }))] })), display?.installed && (SP_JSX.jsxs(DFL.PanelSection, { title: "Virtual display", children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Status", children: virtualDisplayText(display) }) }), display.available && (SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: "Stream with the TV off", description: "Keeps a virtual screen ready while no real one is found, so Moonlight can still connect and use HDR", checked: !!display.standby, onChange: (value) => changeDisplay(virtualDisplayStandby(value), value ? "Ready to stream with the TV off." : "Streaming needs the TV on.") }) }), display.phase === "active" && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ButtonItem, { layout: "below", onClick: () => changeDisplay(virtualDisplayRelease(), "The picture is going back to the TV."), children: "End stream, use the TV" }) }))] }))] })), SP_JSX.jsxs(DFL.PanelSection, { title: "Volume Buttons (+/-)", children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: "+/- buttons & MQTT events", description: "Replaces the Game Mode volume slider with +/- buttons and publishes every press via MQTT (even at max volume or while muted)", checked: buttonsEnabled, onChange: handleButtonsToggle }) }), buttonsEnabled && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Last press", children: lastButton || "—" }) })), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ButtonItem, { layout: "below", onClick: handleWireplumberRestart, children: "Restart audio service" }) }), buttonsMsg && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Status", children: buttonsMsg }) }))] }), SP_JSX.jsxs(DFL.PanelSection, { title: "Plugin", children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Version", children: update
+                            } }) }), games.enabled && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Status", children: gamesText(games) }) })), games.enabled && games.can_pair && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: "Pair a new TV with one press", description: "Asks here when a TV with Harbour wants in, instead of you typing its number. Uses the sign-in for Rubylight's page that is saved on this PC", checked: games.pairing, onChange: (value) => {
+                                setGames({ ...games, pairing: value });
+                                gamesPairing(value).then(setGames).catch(() => { });
+                            } }) }))] })), SP_JSX.jsxs(DFL.PanelSection, { title: "Volume Buttons (+/-)", children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: "+/- buttons & MQTT events", description: "Replaces the Game Mode volume slider with +/- buttons and publishes every press via MQTT (even at max volume or while muted)", checked: buttonsEnabled, onChange: handleButtonsToggle }) }), buttonsEnabled && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Last press", children: lastButton || "—" }) })), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ButtonItem, { layout: "below", onClick: handleWireplumberRestart, children: "Restart audio service" }) }), buttonsMsg && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Status", children: buttonsMsg }) }))] }), SP_JSX.jsxs(DFL.PanelSection, { title: "Plugin", children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Version", children: update
                                 ? update.update_available
                                     ? `${update.current} → ${update.latest} available`
                                     : `${update.current} (up to date)`

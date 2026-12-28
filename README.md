@@ -45,8 +45,8 @@ between devices, all over MQTT.
 > Built with the help of AI (Claude Code). Not affiliated with Valve.
 
 > **This is a fork** of [jjuuzzii/decky-ha-mqtt-plugin](https://github.com/jjuuzzii/decky-ha-mqtt-plugin),
-> which wrote versions up to 0.6.1. Added here: Sunshine/Moonlight detection, cover art, power
-> commands that check they worked, and the [virtual display](#virtual-display-sunshine--moonlight).
+> which wrote versions up to 0.6.1. Added here: Moonlight detection, cover art, power commands
+> that check they worked, and [your games on the TV](#your-games-on-the-tv-harbour).
 > There is no release of the fork yet, so the installers below still fetch the original:
 > to get this version, [build it from source](#building-from-source).
 
@@ -211,8 +211,8 @@ With the default base topic `decky/steamdeck` (configurable):
 
 ## Sunshine / Moonlight streaming
 
-If you stream from the device with [Sunshine](https://github.com/LizardByte/Sunshine) to a
-Moonlight client, the combined **Streaming** sensor turns on for either Steam Link or
+If you stream from the device with [Sunshine](https://github.com/LizardByte/Sunshine) or
+[Rubylight](https://github.com/RamazanKara/Rubylight) to a Moonlight client, the combined **Streaming** sensor turns on for either Steam Link or
 Sunshine, so the TV sync blueprint needs no changes; a separate **Sunshine Streaming**
 sensor and the `source` attribute let you tell them apart.
 
@@ -223,29 +223,40 @@ Those files are readable by every user, so this works the same for native, Flatp
 root-run installs (such as the **Decky Sunshine** plugin) with no extra permissions, log
 access or Sunshine credentials.
 
-- Enabled by default; toggle it under **Sunshine / Moonlight** in the plugin panel.
-- If you changed Sunshine's `port` setting, enter the same base port in the panel.
-- [Rubylight](https://github.com/RamazanKara/Rubylight) works too: enter its base port. It keeps
-  its video socket open all the time, so the plugin reads its number of live sessions from
-  `http://127.0.0.1:<port>/serverinfo` instead. The sensor keeps the name **Sunshine Streaming**.
+Rubylight keeps that socket open all the time, so for it the plugin reads the number of live
+sessions from `http://127.0.0.1:<port>/serverinfo` instead. The sensor is called **Sunshine
+Streaming** either way.
+
+- Enabled by default; toggle it under **Moonlight** in the plugin panel.
+- If you changed the `port` setting of Sunshine or Rubylight, enter the same base port there.
 - A session counts as active while a Moonlight client is connected. Closing Moonlight
   ends it even if the game keeps running on the host.
 
-## Virtual display (Sunshine / Moonlight)
+## Your games on the TV (Harbour)
 
-An optional service in [`stream-display/`](stream-display/README.md) adds a "Virtual Display" entry
-to Moonlight: Gaming Mode moves to a screen the size of the client's, and back to the TV afterwards.
-"Desktop" keeps streaming what is on the TV.
+[Harbour](https://github.com/sysmoon14/harbour) is a home screen for Android TV that plays this PC's
+games, streamed by [Rubylight](https://github.com/RamazanKara/Rubylight). Rubylight tells it which games
+are installed; this plugin adds the rest of the Steam library:
 
-It switches screens, so it needs root, and it is a service of its own rather than part of the plugin:
-restarting Decky or updating the plugin leaves a running stream alone. Install it with
-`sudo stream-display/install.sh` (AMD graphics card with a free DisplayPort, Sunshine run by
-[Decky Sunshine](https://github.com/s0t7x/decky-sunshine)).
+- every game, installed or not, non-Steam games too, with when and how long you played. Games you hid in
+  Steam stay hidden;
+- covers, wide pictures and logos, your own (e.g. from SteamGridDB) before Steam's, at a size for a TV;
+- what a game is about: from Steam, or for a non-Steam game from Steam's store or Wikipedia, looked up
+  by its title the first time you open it.
 
-With the service installed, the plugin panel gets a **Virtual display** section: what it is doing,
-**Stream with the TV off**, and a button that ends the stream and gives the picture back to the TV.
-Over MQTT, `virtual_display` in `<base>/streaming/attributes` says whether a Sunshine stream uses it
-(the TV is dark) or shows the TV's own picture.
+Switch on **Show my games on the TV** under **Harbour** in the plugin panel. The plugin then answers on
+port 47995 of the home network, with Rubylight's certificate and only to devices that are paired with
+Rubylight. Unpair one there and it is out here too. Nothing asked over that port can start, stop or
+change anything on the PC.
+
+**Pair a new TV with one press** is a second switch, off by default: a TV that wants in then asks on
+this PC, instead of you typing its number into Rubylight's page. Rubylight has no smaller key for that
+than the whole sign-in for its page, so the plugin reads it from `~/.config/rubylight/console-login`
+(one line, `name:password`) when you press "Let it in", and at no other time. Without that file the
+switch isn't shown.
+
+To see non-Steam games in Moonlight as well, turn on Rubylight's own setting for them
+(`steam_include_shortcuts`).
 
 ## Building from source
 
@@ -264,11 +275,10 @@ pip install --target=py_modules --platform manylinux2014_x86_64 --python-version
 pip install --target=py_modules --no-deps paho-mqtt==1.6.1
 ```
 
-Tests need nothing but Python:
+Tests need Python, `openssl` and `ffmpeg`:
 
 ```bash
 python3 -B -m unittest discover -s tests
-python3 -B stream-display/tests/test_streamdisplay.py
 ```
 
 Then zip the folder (`plugin.json`, `package.json`, `main.py`, `dist/`, `py_modules/`)

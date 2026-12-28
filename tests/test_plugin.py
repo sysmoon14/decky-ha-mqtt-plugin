@@ -1,4 +1,3 @@
-import json
 import unittest
 from unittest import mock
 
@@ -50,16 +49,6 @@ class Startup(unittest.IsolatedAsyncioTestCase):
     async def test_nothing_streaming(self):
         p = await self.start(set())
         self.assertEqual(p.mqtt._state["streaming"], "OFF")
-
-    async def test_says_when_the_stream_is_a_virtual_display(self):
-        p = await self.start(set())
-        for phase, want in (("active", True), ("idle", False)):
-            with mock.patch("virtual_display.ask", new=mock.AsyncMock(return_value={"phase": phase})):
-                await p._set_stream_source("sunshine", True)
-            self.assertEqual(p.mqtt._state["streaming"], "ON")
-            self.assertIs(json.loads(p.mqtt._state["streaming/attributes"])["virtual_display"], want)
-            await p._set_stream_source("sunshine", False)
-            self.assertIs(json.loads(p.mqtt._state["streaming/attributes"])["virtual_display"], False)
 
     async def test_save_and_connect_keeps_the_volume_buttons(self):
         p = await self.start(set())

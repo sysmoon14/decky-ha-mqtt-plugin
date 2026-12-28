@@ -22,10 +22,10 @@ DEFAULTS = {
     "sunshine_enabled": True,
     # Sunshine's "port" setting (base port); only change if you changed it in Sunshine.
     "sunshine_port": 47989,
-    # Steam's games in Sunshine's list, and the whole library for Harbour (games.py).
+    # The whole Steam library, for Harbour on a TV (games.py).
     "games_enabled": False,
-    # What Harbour shows to read the library; made on first use.
-    "harbour_key": "",
+    # Letting a new TV in with one press, with the sign-in for Rubylight's page (rubylight.py).
+    "games_pairing": False,
 }
 
 

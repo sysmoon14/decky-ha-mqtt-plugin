@@ -1,8 +1,0 @@
-#!/bin/sh
-# Newer Sunshine Flatpaks put "flatpak-spawn --host" in front of every entry's commands. That needs a login session's
-# message bus, which Decky's Sunshine (root, no session) doesn't have, so no entry with a command would start. Ours only
-# talk to files and a port that are the same in here: run them right here. Anybody else's goes on to the real thing.
-case "$*" in
-  *"${0%/bin/*}/"*) while [ "${1#--}" != "$1" ]; do shift; done; exec "$@";;
-esac
-exec /usr/bin/flatpak-spawn "$@"
