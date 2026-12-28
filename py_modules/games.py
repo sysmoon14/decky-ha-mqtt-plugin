@@ -45,14 +45,16 @@ _PAIR_AGAIN = 120
 _SHORTCUT = 1 << 31  # what Steam calls a non-Steam game is a number from here on
 
 _TYPES = {b"\x89PNG": "image/png", b"\xff\xd8\xff": "image/jpeg", b"RIFF": "image/webp"}
-# What a picture is made into for Harbour: ffmpeg filter, output. A logo keeps its see-through parts.
+# What a picture is made into for Harbour: ffmpeg filter, output.
 _FIT = "scale='min({w},iw)':'min({h},ih)':force_original_aspect_ratio=decrease"
 _MADE = {
     "cover": (_FIT.format(w=400, h=600), "jpg"),
     "wide": (_FIT.format(w=920, h=430), "jpg"),
     # Behind everything, so the middle of it: much wider than a TV, it would be low and soft if it were shown whole.
     "hero": ("crop='min(iw,ih*16/9)':'min(ih,iw*9/16)',scale='min(1920,iw)':-2", "jpg"),
-    "logo": (_FIT.format(w=800, h=400), "png"),
+    # A logo keeps its see-through parts. ffmpeg fills them in when a PNG has a palette, unless it's told what to work in. What's under
+    # them has a colour of its own that nobody is meant to see, and multiplied first it doesn't run into the rim.
+    "logo": ("format=gbrap,premultiply=inplace=1," + _FIT.format(w=800, h=400) + ",unpremultiply=inplace=1,format=rgba", "png"),
 }
 
 
@@ -378,6 +380,8 @@ class Games:
                     st = os.stat(path)
                     kinds += kind[0]
                     marks.append(f"{path}|{st.st_mtime_ns}|{st.st_size}")
+                    if kind == "logo":  # made another way since 0.12.1, and TVs keep what they have until this changes
+                        marks.append(_MADE[kind][0])
             if "c" not in kinds and g.get("steam") and g.get("cover"):
                 kinds += "c"  # Steam has one, just not here yet
                 marks.append(g["cover"])

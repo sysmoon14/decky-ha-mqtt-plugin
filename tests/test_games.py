@@ -4,10 +4,12 @@ import json
 import os
 import shutil
 import ssl
+import struct
 import subprocess
 import tempfile
 import threading
 import unittest
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -30,6 +32,15 @@ GONE = {"id": "1942280", "app": 1942280, "name": "Brotato", "installed": False, 
 def picture(path: Path, size="300x450", colour="red"):
     path.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"color={colour}:s={size}", "-frames:v", "1", str(path)], check=True)
+
+
+def lettering(path: Path):
+    """A PNG with a palette: a red bar across the middle, and nothing round it. That nothing is green to anybody who forgets to look."""
+    def part(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    rows = b"".join(b"\0" + bytes([1 if 100 <= y < 300 else 0]) * 1600 for y in range(400))
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + part(b"IHDR", struct.pack(">IIBBBBB", 1600, 400, 8, 3, 0, 0, 0))
+                     + part(b"PLTE", bytes((60, 130, 70, 255, 0, 0))) + part(b"tRNS", bytes((0, 255))) + part(b"IDAT", zlib.compress(rows)) + part(b"IEND", b""))
 
 
 def certificate(folder: Path, name: str, subject="NVIDIA GameStream Client", *more) -> Path:
@@ -236,6 +247,24 @@ class GamesTest(unittest.IsolatedAsyncioTestCase):
             for _ in range(2):
                 self.assertEqual((await ask("GET", f"/art/{GONE['id']}/cover"))[2], b"\xff\xd8\xffcover")
             fetch.assert_called_once()
+
+    async def test_a_logo_stays_see_through(self):
+        await self.fill(KART)
+        before = json.loads((await ask("GET", "/library"))[2])["games"][0]["art"]
+        lettering(self.grid / "3495708971_logo.png")
+        body = (await ask("GET", f"/art/{KART['id']}/logo"))[2]
+        dots = subprocess.run(["ffmpeg", "-v", "error", "-i", "-", "-f", "rawvideo", "-pix_fmt", "rgba", "-"], input=body, capture_output=True).stdout
+        self.assertEqual(len(dots), 800 * 200 * 4)
+        column = [dots[(y * 800 + 400) * 4:][:4] for y in range(200)]
+        self.assertEqual((column[5][3], column[195][3], column[100][3]), (0, 0, 255))
+        self.assertGreater(column[100][0], 245)
+        for red, green, blue, there in column:
+            if there > 24:
+                self.assertLess(green, 40, "the colour nobody should see has run into the rim")
+        # What was made the old way is still on the TVs, under the old mark.
+        with mock.patch.dict(games._MADE, logo=("scale=800:-1", "png")):
+            old = games.Games._look_for_pictures([KART])[KART["id"]]
+        self.assertNotIn(old, (before, games.Games._look_for_pictures([KART])[KART["id"]]))
 
     async def test_no_header_no_answer(self):
         self.assertEqual((await ask("GET", "/", more=""))[0], 404)
