@@ -1,11 +1,11 @@
 #!/bin/bash
-# sudo ./install.sh [install|uninstall] [--keep-sunshine] [--dry-run]
+# sudo ./install.sh [install|uninstall] [--old-sunshine] [--dry-run]
 #   install: /opt/streamdisplay (owned by root, kept over SteamOS updates), a service, a "Virtual Display" entry in Sunshine;
-#   Sunshine goes to 2026.516 and stays there (newer ones stream a virtual display black): --keep-sunshine leaves it alone.
-#   uninstall: all of it away again, Sunshine back to the newest version if install had changed it.
+#   Sunshine's own version is left alone. --old-sunshine puts it on 2026.516 and keeps it there: for a virtual display that streams black.
+#   uninstall: all of it away again, Sunshine back to the newest version if it is still on the one --old-sunshine put there.
 set -euo pipefail
-here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd); what=install; keep=0; dry=0
-for a in "$@"; do case $a in install|uninstall) what=$a;; --keep-sunshine) keep=1;; --dry-run) dry=1;; *) echo "unknown: $a" >&2; exit 2;; esac; done
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd); what=install; old=0; dry=0
+for a in "$@"; do case $a in install|uninstall) what=$a;; --old-sunshine) old=1;; --keep-sunshine) old=0;; --dry-run) dry=1;; *) echo "unknown: $a" >&2; exit 2;; esac; done
 APP=dev.lizardbyte.app.Sunshine; OLD=62e90ef28d2c760d77e85233e1c5754c29f56e430b726947cdd79867915901e2
 CFG=/root/.var/app/$APP/config; COMM=$CFG/streamdisplay; APPS=$CFG/sunshine/apps.json; TO=/opt/streamdisplay; UNIT=/etc/systemd/system/streamdisplay.service
 run() { if [ $dry = 1 ]; then echo "would run: $*"; else "$@"; fi; }
@@ -24,7 +24,7 @@ if [ $what = install ]; then
   echo "3/5 starting the service"
   run systemctl daemon-reload; run systemctl enable streamdisplay; run systemctl restart streamdisplay
   echo "4/5 Sunshine's version"
-  if [ $keep = 0 ] && [ "$(version)" != $OLD ]; then
+  if [ $old = 1 ] && [ "$(version)" != $OLD ]; then
     run flatpak update --system -y --commit=$OLD $APP
     flatpak mask --system 2>/dev/null | grep -q $APP || run flatpak mask --system $APP
     run touch $TO/pinned
@@ -37,7 +37,7 @@ if [ $what = install ]; then
 else
   run systemctl disable --now streamdisplay || true
   if [ -e $APPS ]; then run python3 "$here/apps.py" remove $APPS $COMM; fi
-  if [ -e $TO/pinned ]; then run flatpak mask --system --remove $APP || true; run flatpak update --system -y $APP || true; fi
+  if [ -e $TO/pinned ] && [ "$(version)" = $OLD ]; then run flatpak mask --system --remove $APP || true; run flatpak update --system -y $APP || true; fi
   run rm -f $UNIT; run systemctl daemon-reload
   run rm -rf $TO $COMM
   run systemctl stop plugin_loader; run flatpak kill $APP || true; sleep 2; run systemctl start plugin_loader   # a Decky restart alone leaves Sunshine running
