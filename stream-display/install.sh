@@ -10,7 +10,8 @@ APP=dev.lizardbyte.app.Sunshine; OLD=62e90ef28d2c760d77e85233e1c5754c29f56e430b7
 CFG=/root/.var/app/$APP/config; COMM=$CFG/streamdisplay; APPS=$CFG/sunshine/apps.json; TO=/opt/streamdisplay; UNIT=/etc/systemd/system/streamdisplay.service
 run() { if [ $dry = 1 ]; then echo "would run: $*"; else "$@"; fi; }
 [ $dry = 1 ] || [ "$(id -u)" = 0 ] || { echo "run it with sudo" >&2; exit 1; }
-version() { flatpak info --system --show-commit $APP 2>/dev/null || true; }
+# a test build is a second copy beside the "stable" one, so name the one that is meant
+version() { flatpak info --system --show-commit $APP//stable 2>/dev/null || true; }
 if [ $what = install ]; then
   [ $dry = 1 ] || [ -d $CFG/sunshine ] || { echo "Decky Sunshine's settings are not in $CFG: start Sunshine from Decky once first" >&2; exit 1; }
   echo "1/5 backing up Sunshine's settings"
@@ -25,7 +26,7 @@ if [ $what = install ]; then
   run systemctl daemon-reload; run systemctl enable streamdisplay; run systemctl restart streamdisplay
   echo "4/5 Sunshine's version"
   if [ $old = 1 ] && [ "$(version)" != $OLD ]; then
-    run flatpak update --system -y --commit=$OLD $APP
+    run flatpak update --system -y --commit=$OLD $APP//stable; run flatpak make-current --system $APP stable
     flatpak mask --system 2>/dev/null | grep -q $APP || run flatpak mask --system $APP
     run touch $TO/pinned
   fi
@@ -37,7 +38,7 @@ if [ $what = install ]; then
 else
   run systemctl disable --now streamdisplay || true
   if [ -e $APPS ]; then run python3 "$here/apps.py" remove $APPS $COMM; fi
-  if [ -e $TO/pinned ] && [ "$(version)" = $OLD ]; then run flatpak mask --system --remove $APP || true; run flatpak update --system -y $APP || true; fi
+  if [ -e $TO/pinned ] && [ "$(version)" = $OLD ]; then run flatpak mask --system --remove $APP || true; run flatpak update --system -y $APP//stable || true; fi
   run rm -f $UNIT; run systemctl daemon-reload
   run rm -rf $TO $COMM
   run systemctl stop plugin_loader; run flatpak kill $APP || true; sleep 2; run systemctl start plugin_loader   # a Decky restart alone leaves Sunshine running
