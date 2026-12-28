@@ -20,7 +20,9 @@ if [ $what = install ]; then
   run install -d -m 755 $TO
   run install -m 644 "$here/streamdisplay.py" "$here/edid.py" "$here/apps.py" "$here/LICENSE" $TO/
   run install -d -m 700 $COMM
-  run install -m 755 "$here/connect.sh" "$here/release.sh" "$here/hold.sh" $COMM/
+  run install -d -m 700 $COMM/bin
+  run install -m 755 "$here/connect.sh" "$here/release.sh" "$here/hold.sh" "$here/play.sh" $COMM/
+  run install -m 755 "$here/flatpak-spawn" $COMM/bin/
   run install -m 644 "$here/streamdisplay.service" $UNIT
   echo "3/5 starting the service"
   run systemctl daemon-reload; run systemctl enable streamdisplay; run systemctl restart streamdisplay

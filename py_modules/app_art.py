@@ -19,9 +19,11 @@ so that layout is checked too.
 import glob
 import os
 
-# Anything bigger is skipped (a huge or animated custom grid): it's sent over
-# MQTT on every game start and only ever shown small.
+# Anything bigger isn't sent over MQTT (a huge or animated custom grid): that
+# happens on every game start, and it's only ever shown small.
 MAX_BYTES = 4 * 1024 * 1024
+# Anything bigger isn't art.
+_MOST_BYTES = 64 * 1024 * 1024
 
 _GRID_EXTENSIONS = ("png", "jpg", "jpeg", "webp")
 _STEAM_DIRS = (".local/share/Steam", ".steam/steam", ".steam/root")
@@ -57,22 +59,22 @@ def steam_root(home: str):
     return None
 
 
-def _usable(path: str) -> bool:
+def _usable(path: str, most: int) -> bool:
     try:
-        return os.path.isfile(path) and 0 < os.path.getsize(path) <= MAX_BYTES
+        return os.path.isfile(path) and 0 < os.path.getsize(path) <= most
     except OSError:
         return False
 
 
-def _newest(paths):
+def _newest(paths, most: int):
     """The most recently changed usable file, or None."""
-    usable = [p for p in paths if _usable(p)]
+    usable = [p for p in paths if _usable(p, most)]
     if not usable:
         return None
     return max(usable, key=lambda p: os.path.getmtime(p))
 
 
-def _custom_grid(root: str, appid: int, suffix: str):
+def _custom_grid(root: str, appid: int, suffix: str, most: int):
     # Every Steam account on the machine has its own grid folder; the newest
     # matching file wins if more than one account has art for this game.
     paths = []
@@ -80,10 +82,10 @@ def _custom_grid(root: str, appid: int, suffix: str):
         paths += glob.glob(
             os.path.join(root, "userdata", "*", "config", "grid", f"{appid}{suffix}.{ext}")
         )
-    return _newest(paths)
+    return _newest(paths, most)
 
 
-def _library_cache(root: str, appid: int, name: str):
+def _library_cache(root: str, appid: int, name: str, most: int):
     cache = os.path.join(root, "appcache", "librarycache")
     stem, ext = os.path.splitext(name)
     candidates = [
@@ -96,23 +98,36 @@ def _library_cache(root: str, appid: int, name: str):
         os.path.join(cache, f"{appid}_{stem}_2x{ext}"),
     ]
     for path in candidates:
-        if _usable(path):
+        if _usable(path, most):
             return path
     return None
 
 
 def find_art(appid, home: str):
     """Path to the best cover art for `appid`, or None if there's none."""
+    return find(appid, home, "cover", MAX_BYTES) or find(appid, home, "wide", MAX_BYTES)
+
+
+# What the library shows for each: the user's own (grid folder), then Steam's.
+KINDS = {
+    "cover": ("p", ("library_600x900.jpg",)),
+    "wide": ("", ("library_header.jpg", "header.jpg")),
+    "hero": ("_hero", ("library_hero.jpg",)),
+    "logo": ("_logo", ("logo.png",)),
+}
+
+
+def find(appid, home: str, kind: str, most: int = _MOST_BYTES):
+    """Path to one kind of art for `appid` (see KINDS), or None if there's none."""
     appid = normalize_appid(appid)
     root = steam_root(home) if appid else None
-    if root is None:
+    if root is None or kind not in KINDS:
         return None
-    return (
-        _custom_grid(root, appid, "p")
-        or _library_cache(root, appid, "library_600x900.jpg")
-        or _custom_grid(root, appid, "")
-        or _library_cache(root, appid, "header.jpg")
-    )
+    suffix, names = KINDS[kind]
+    path = _custom_grid(root, appid, suffix, most)
+    for name in names:
+        path = path or _library_cache(root, appid, name, most)
+    return path
 
 
 def read_art(path):

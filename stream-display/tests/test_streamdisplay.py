@@ -143,6 +143,11 @@ class Case(unittest.TestCase):
         self.assertEqual(json.loads(c.recv(1000))["phase"], "idle"); self.s.poll_control()
         gone = socket.socket(socket.AF_UNIX); gone.connect(p); gone.close(); self.s.poll_control()       # a caller that hangs up
     def test_standby_off(self): self.up(tv=False); self.ticks(100); self.assertEqual(self.k.writes, [])
+    def test_panel_games(self):
+        self.up(); f = T/"in"; f.mkdir(); (f/"games.json").write_text(json.dumps({"games": [{"id": 5, "name": "A b"}]}))
+        sd.APPS = T/"apps.json"; self.assertIn("error", self.s.control(f"games {f}")); sd.APPS.write_text(json.dumps({"apps": [{"name": "Desktop"}]}))
+        self.assertEqual(self.s.control(f"games {f}\n"), {"games": 1, "changed": True, "names": {"5": "A b"}}); self.assertEqual(self.s.control(f"games {f}"), {"games": 1, "changed": False, "names": {"5": "A b"}})
+        self.assertEqual(self.s.control("games off"), {"games": 0, "changed": True, "names": {}}); self.assertEqual(self.s.control("games"), {"error": "not understood"})
     def test_edid(self):
         for w, h, r in ((1920, 1080, 60), (1280, 800, 90), (3840, 2160, 120), (2796, 1290, 120), (1920, 1080, 240)):
             for d in (0, 1):

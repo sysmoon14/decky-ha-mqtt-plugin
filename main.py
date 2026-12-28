@@ -13,6 +13,7 @@ import update_check
 import virtual_display
 from audio_volume import AudioVolumeMonitor
 from external_volume import ExternalVolumeServer
+from games import Games
 from guide_button import GuideButtonMonitor
 from mqtt_client import MqttManager
 from proc_env import user_env
@@ -39,6 +40,10 @@ _POWER_VERIFY_SECONDS = {"suspend": 30, "shutdown": 90, "reboot": 90}
 # instead of leaving it to every consumer.
 _VOLUME_BUTTON_DEBOUNCE_SECONDS = 0.4
 
+# Changed only by their own switches. The panel sends back every setting it loaded when it opened, so taking these from
+# there would undo a switch made earlier in the same visit.
+_OWN_SETTINGS = ("volume_buttons_enabled", "games_enabled", "harbour_key")
+
 
 class Plugin:
     # -- lifecycle ----------------------------------------------------------
@@ -50,6 +55,7 @@ class Plugin:
         # can call set_running_app/set_streaming as soon as _main yields, and
         # those need self.mqtt to exist. Constructing it doesn't connect.
         self.mqtt = MqttManager(self.loop, self._handle_power_command)
+        self.games = Games(self.loop, lambda: self.settings)  # also before the first await
         self._running_app = {"appid": None, "name": ""}
         # Streaming state per source; <base>/streaming is ON if any is active.
         self._streaming = {"steam_link": False, "sunshine": False}
@@ -127,6 +133,7 @@ class Plugin:
             self.sunshine.start()
 
         self._update_cache = None
+        await self.games.start()
 
         self._stats_task = self.loop.create_task(self._stats_loop())
         self._resume_task = self.loop.create_task(self._resume_watch())
@@ -149,12 +156,16 @@ class Plugin:
             self.sunshine.stop(report=False)
         if hasattr(self, "ext_volume"):
             await self.ext_volume.stop()
+        if hasattr(self, "games"):
+            await self.games.stop()
         if hasattr(self, "mqtt"):
             self.mqtt.disconnect()
         decky.logger.info("MQTT Status plugin unloaded")
 
     async def _uninstall(self):
         external_volume.remove_conf()
+        if hasattr(self, "games") and self.games.enabled:
+            await self.games.turn(False)  # Sunshine's games would start nothing without us
         await self._unload()
 
     async def _migration(self):
@@ -310,21 +321,15 @@ class Plugin:
 
     # -- MQTT / general settings, callable from the frontend ----------------
     async def get_settings(self) -> dict:
-        return self.settings
+        return {k: v for k, v in self.settings.items() if k != "harbour_key"}
 
     async def save_settings(self, settings: dict) -> dict:
-        # volume_buttons_enabled is owned by volume_buttons_set(). The panel
-        # sends back the whole settings object it loaded when it opened, so
-        # accepting the flag here would overwrite a toggle made earlier in the
-        # same panel visit with that stale copy.
-        settings = {
-            k: v for k, v in (settings or {}).items() if k != "volume_buttons_enabled"
-        }
+        settings = {k: v for k, v in (settings or {}).items() if k not in _OWN_SETTINGS}
         plugin_settings.save(settings)
         self.settings = plugin_settings.load()
         self.mqtt.connect(self.settings)
         self._apply_sunshine_settings()
-        return self.settings
+        return await self.get_settings()
 
     def _apply_sunshine_settings(self):
         self.sunshine.set_base_port(self.settings.get("sunshine_port", 47989))
@@ -404,6 +409,26 @@ class Plugin:
 
     async def virtual_display_standby(self, enabled: bool) -> dict:
         return await virtual_display.ask(f"standby {'on' if enabled else 'off'}")
+
+    # -- games (games.py), callable from the frontend -----------------------
+    async def games_state(self) -> dict:
+        return self.games.state()
+
+    async def games_set(self, enabled: bool) -> dict:
+        await self.games.turn(enabled)
+        return self.games.state()
+
+    async def games_library(self, games: list) -> None:
+        await self.games.set_library(games)
+
+    async def games_pending(self) -> list:
+        return self.games.pending()
+
+    async def game_over(self, game_id: str, why: str = "") -> None:
+        await self.games.game_over(game_id, why)
+
+    async def games_answer(self, token: str, value=None) -> None:
+        await self.games.answer(token, value)
 
     async def check_update(self) -> dict:
         now = time.monotonic()

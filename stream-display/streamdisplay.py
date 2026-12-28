@@ -4,7 +4,8 @@
 While Moonlight runs the "Virtual Display" entry, a spare DisplayPort of the graphics card gets a made-up EDID and is
 forced on, the real screens are forced off, and Gaming Mode (or the desktop) moves over. It moves back when the session
 is quit, when no stream has run for END_GRACE s, or when this service stops. Sunshine (sandboxed) talks to it through
-files in COMM, so nothing can hang if the service is down. The Decky plugin asks and steers it through the socket CONTROL.
+files in COMM, so nothing can hang if the service is down. The Decky plugin asks and steers it through the socket CONTROL,
+and hands over the Steam games for Sunshine's list there (apps.py): the list is root's, so the plugin can't write it itself.
 Idea and the poke/ordering findings: SteamOS-VD-Sunshine by
 joonashamunen and sunshine_virt_display by frostplexx (both MIT).
 """
@@ -12,11 +13,12 @@ import json, os, re, shutil, signal, socket, subprocess, sys, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import edid
+import apps, edid
 
 SYS = Path(os.environ.get("SD_SYS", "/sys"))
 PROC = Path(os.environ.get("SD_PROC", "/proc"))
 COMM = Path(os.environ.get("SD_COMM", "/root/.var/app/dev.lizardbyte.app.Sunshine/config/streamdisplay"))
+APPS = Path(os.environ.get("SD_APPS", str(COMM.parent / "sunshine/apps.json")))      # Sunshine's list
 STATE = Path(os.environ.get("SD_STATE", "/run/streamdisplay/state.json"))
 CONTROL = Path(os.environ.get("SD_CONTROL", "/run/streamdisplay/control"))
 CONTROL_GROUP = os.environ.get("SD_GROUP", "deck")              # who may use it, besides root
@@ -334,12 +336,26 @@ class Service:
             with c:
                 try:
                     c.settimeout(0.5)
-                    c.sendall(json.dumps(self.control(c.recv(200).decode("ascii", "replace"))).encode() + b"\n")
+                    c.sendall(json.dumps(self.control(c.recv(1000).decode("ascii", "replace"))).encode() + b"\n")
                 except OSError:
                     pass                 # gone again
 
+    def games(self, folder):
+        """The games of <folder>/games.json in Sunshine's list, each with <folder>/<id>.png; None: no games."""
+        try:
+            names, changed = apps.sync(str(APPS), str(COMM), folder)
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            log(f"games: {e!r}")
+            return {"error": f"{type(e).__name__}: {e}"}
+        if changed:
+            log(f"games in Sunshine's list: {len(names)}")
+        return {"games": len(names), "changed": changed, "names": names}
+
     def control(self, text):
         x = text.split()
+        if x[:1] == ["games"] and len(x) > 1:
+            folder = text.strip()[len("games "):]
+            return self.games(None if folder == "off" else folder)
         if x == ["release"]:
             if self.d.phase == "active":
                 self.end("screen asked back from the panel")

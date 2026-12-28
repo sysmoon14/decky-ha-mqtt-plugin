@@ -19,6 +19,7 @@ import {
 } from "@decky/api";
 import { useEffect, useState } from "react";
 import { FaVolumeUp } from "react-icons/fa";
+import { GamesState, gamesSet, gamesState, startGames } from "./games";
 
 interface Settings {
   mqtt_host: string;
@@ -136,6 +137,12 @@ function virtualDisplayText(d: VirtualDisplay): string {
   return "Ready";
 }
 
+function gamesText(g: GamesState): string {
+  if (g.trouble) return g.trouble;
+  if (!g.library) return "Reading Steam's library…";
+  return `${g.listed} ready to play, ${g.library} in your library`;
+}
+
 function Content() {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [status, setStatus] = useState<ConnectionStatus>({ connected: false, error: null });
@@ -150,6 +157,7 @@ function Content() {
   const [runningAppName, setRunningAppName] = useState<string>("");
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
   const [display, setDisplay] = useState<VirtualDisplay | null>(null);
+  const [games, setGames] = useState<GamesState | null>(null);
   const [streaming, setStreaming] = useState<StreamingState>({
     steam_link: false,
     sunshine: false,
@@ -191,6 +199,9 @@ function Content() {
       }
     );
 
+    gamesState().then(setGames).catch(() => {});
+    const gamesListener = addEventListener<[state: GamesState]>("games_changed", setGames);
+
     virtualDisplayStatus().then(setDisplay).catch(() => {});
     setRunningAppName((Router.MainRunningApp as any)?.display_name ?? "");
     checkUpdate().then(setUpdate).catch(() => {});
@@ -208,6 +219,7 @@ function Content() {
       removeEventListener("volume_button", buttonListener);
       removeEventListener("guide_button", guideListener);
       removeEventListener("streaming_changed", streamingListener);
+      removeEventListener("games_changed", gamesListener);
       clearInterval(poll);
     };
   }, []);
@@ -468,6 +480,34 @@ function Content() {
         )}
       </PanelSection>
 
+      {games && (
+        <PanelSection title="Games">
+          <PanelSectionRow>
+            <ToggleField
+              label="Steam games in Moonlight"
+              description="Puts your installed games, non-Steam ones too, in Sunshine's list with their covers, and shows Harbour your whole library. Hidden games stay hidden"
+              checked={games.enabled}
+              onChange={(value) => {
+                setGames({ ...games, enabled: value });
+                gamesSet(value).then(setGames).catch(() => {});
+              }}
+            />
+          </PanelSectionRow>
+          {games.enabled && (
+            <PanelSectionRow>
+              <Field label="Status">{gamesText(games)}</Field>
+            </PanelSectionRow>
+          )}
+          {games.enabled && !games.signed_in && (
+            <PanelSectionRow>
+              <Field label="Pairing">
+                Sign in once in the Decky Sunshine panel to let new TVs in with one press
+              </Field>
+            </PanelSectionRow>
+          )}
+        </PanelSection>
+      )}
+
       {display?.installed && (
         <PanelSection title="Virtual display">
           <PanelSectionRow>
@@ -641,6 +681,8 @@ export default definePlugin(() => {
     }
   );
 
+  const stopGames = startGames();
+
   // One-time toast per Steam session if a plugin update is available.
   const updateToastTimer = setTimeout(() => {
     checkUpdate()
@@ -662,6 +704,7 @@ export default definePlugin(() => {
     icon: <FaVolumeUp />,
     onDismount() {
       clearTimeout(updateToastTimer);
+      stopGames();
       lifetimeHook?.unregister?.();
       devicesHook?.unregister?.();
       removeEventListener("power_command", powerListener);
