@@ -19,7 +19,7 @@ import {
 } from "@decky/api";
 import { useEffect, useState } from "react";
 import { FaVolumeUp } from "react-icons/fa";
-import { GamesState, gamesPairing, gamesSet, gamesState, startGames } from "./games";
+import { GamesState, gamesPairing, gamesSet, gamesShortcuts, gamesState, startGames } from "./games";
 
 interface Settings {
   mqtt_host: string;
@@ -471,6 +471,22 @@ function Content() {
                 onChange={(value) => {
                   setGames({ ...games, pairing: value });
                   gamesPairing(value).then(setGames).catch(() => {});
+                }}
+              />
+            </PanelSectionRow>
+          )}
+          {games.enabled && games.can_pair && (
+            <PanelSectionRow>
+              <ToggleField
+                label="Stream my non-Steam games"
+                description={
+                  games.listing ||
+                  "Keeps the ones that are installed in Rubylight's list, for Harbour and Moonlight, and the rest out of it. Uses the same sign-in"
+                }
+                checked={games.shortcuts}
+                onChange={(value) => {
+                  setGames({ ...games, shortcuts: value, listing: "" });
+                  gamesShortcuts(value).then(setGames).catch(() => {});
                 }}
               />
             </PanelSectionRow>

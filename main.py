@@ -41,7 +41,7 @@ _VOLUME_BUTTON_DEBOUNCE_SECONDS = 0.4
 
 # Changed only by their own switches. The panel sends back every setting it loaded when it opened, so taking these from
 # there would undo a switch made earlier in the same visit.
-_OWN_SETTINGS = ("volume_buttons_enabled", "games_enabled", "games_pairing")
+_OWN_SETTINGS = ("volume_buttons_enabled", "games_enabled", "games_pairing", "games_shortcuts")
 
 
 class Plugin:
@@ -160,6 +160,8 @@ class Plugin:
 
     async def _uninstall(self):
         external_volume.remove_conf()
+        if hasattr(self, "games"):
+            await self.games.forget()
         await self._unload()
 
     async def _migration(self):
@@ -396,6 +398,10 @@ class Plugin:
 
     async def games_pairing(self, enabled: bool) -> dict:
         await self.games.turn_pairing(enabled)
+        return self.games.state()
+
+    async def games_shortcuts(self, enabled: bool) -> dict:
+        await self.games.turn_shortcuts(enabled)
         return self.games.state()
 
     async def games_library(self, games: list, hidden: list = None) -> None:

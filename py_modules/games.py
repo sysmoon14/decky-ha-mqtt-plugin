@@ -5,9 +5,13 @@ through Steam. This gives Harbour what that list hasn't got: the whole library a
 aren't installed too, non-Steam games too, hidden ones left out), which of them can't be played just now because somebody
 else in the Steam Family has every copy, Steam's pictures or the owner's own at a size for a TV, and what a game is about. The frontend reads the library and hands it over; the listener passes it on, to paired devices only.
 It is also how a new TV gets in with one press on the PC rather than a PIN typed there.
+
+Rubylight can list non-Steam games as well, but only every one Steam has, and with Unifideck those are mostly games that aren't
+here. If the owner says so, it is kept told which to leave out.
 """
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import os
@@ -23,6 +27,7 @@ import game_info
 import listener
 import plugin_settings
 import rubylight
+import unifideck
 from listener import Refused
 from proc_env import user_env
 
@@ -31,8 +36,13 @@ _ABOUT_WAIT = 12
 _LOOK_WAIT = 4
 _LOOK_AGAIN = 8
 _ART_AGAIN = 300
+# How often to see whether a game from Unifideck came or went, and how long to leave Rubylight alone after it said no.
+_KEEP_UP = 20
+_LIST_AGAIN = 600
 # After "Not now", the same device isn't asked about again for this long.
 _PAIR_AGAIN = 120
+
+_SHORTCUT = 1 << 31  # what Steam calls a non-Steam game is a number from here on
 
 _TYPES = {b"\x89PNG": "image/png", b"\xff\xd8\xff": "image/jpeg", b"RIFF": "image/webp"}
 # What a picture is made into for Harbour: ffmpeg filter, output. A logo keeps its see-through parts.
@@ -74,11 +84,18 @@ class Games:
         self._dir = os.path.join(
             getattr(decky, "DECKY_PLUGIN_RUNTIME_DIR", None) or decky.DECKY_PLUGIN_SETTINGS_DIR, "games"
         )
-        self.library = []  # as the frontend sent it
+        self._sent = []  # the library as the frontend sent it
+        self.library = []  # the same, but with what is installed put right
         self.hidden = []  # what Rubylight knows the hidden ones by: it lists those that are installed all the same
         self._taken = (float("-inf"), {})  # when it was looked at, {id of a game with no copy left just now: who has the last}
         self._looking = asyncio.Lock()
         self._by_id = {}
+        self.unifideck = unifideck.Unifideck()
+        self._list = {}  # what was done to Rubylight's list, so that it can be undone. Nothing: nothing
+        self._listed = None  # what it was last told
+        self._listing = asyncio.Lock()
+        self._list_trouble = ("", 0.0)  # what is wrong, and until when to leave it alone
+        self._keeping_up = None
         self._steam = False  # whether the frontend has spoken: it can be asked things
         self._told = (None, 0.0, b"", "")  # (library, when, the answer, its mark)
         self._making = asyncio.Semaphore(4)
@@ -110,26 +127,49 @@ class Games:
         """Whether a press here can let a TV in. It takes the sign-in for Rubylight's page, so only if the owner says so."""
         return bool(self._settings().get("games_pairing")) and self.host.signed_in()
 
+    @property
+    def lists(self) -> bool:
+        """Whether Rubylight's list is to have the non-Steam games that are here."""
+        return self.enabled and bool(self._settings().get("games_shortcuts"))
+
     async def start(self):
         if self.enabled:
             await self.listener.start()
+        if self._keeping_up is None:
+            self._keeping_up = self._loop.create_task(self._keep_up())
 
     async def stop(self):
+        if self._keeping_up is not None:
+            self._keeping_up.cancel()
+            self._keeping_up = None
         await self.listener.stop()
+
+    async def forget(self):
+        """The plugin is being removed: Rubylight's list goes back to what it was."""
+        self._settings()["games_shortcuts"] = False
+        await self._tell_rubylight()
 
     async def turn(self, on: bool):
         plugin_settings.save({"games_enabled": bool(on)})
         self._settings()["games_enabled"] = bool(on)
         if on:
-            await self.start()
+            await self.listener.start()
             await decky.emit("games_read")
         else:
-            await self.stop()
+            await self.listener.stop()
+        await self._tell_rubylight()
         await self._tell()
 
     async def turn_pairing(self, on: bool):
         plugin_settings.save({"games_pairing": bool(on)})
         self._settings()["games_pairing"] = bool(on)
+        await self._tell()
+
+    async def turn_shortcuts(self, on: bool):
+        plugin_settings.save({"games_shortcuts": bool(on)})
+        self._settings()["games_shortcuts"] = bool(on)
+        await self._run(self.unifideck.look)
+        await self._tell_rubylight()
         await self._tell()
 
     def state(self) -> dict:
@@ -141,6 +181,8 @@ class Games:
             "trouble": self.listener.error if self.enabled else "",
             "can_pair": self.host.signed_in(),
             "pairing": self.pairs,
+            "shortcuts": self.lists,
+            "listing": self._how_the_list_is(),
         }
 
     async def _tell(self):
@@ -151,19 +193,28 @@ class Games:
 
     # -- the library ---------------------------------------------------------
     def _load(self):
+        self.unifideck.look()
         try:
             with open(os.path.join(self._dir, "library.json")) as f:
                 kept = json.load(f)
             self._take(kept["games"], kept["hidden"])
         except (OSError, ValueError, KeyError, TypeError):
             pass  # the first time
+        try:
+            with open(os.path.join(self._dir, "list.json")) as f:
+                kept = json.load(f)
+            self._list = {"was": kept["was"], "ours": [int(a) for a in kept["ours"]], "gone": [int(a) for a in kept["gone"]]}
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
 
     def _take(self, games, hidden):
-        library = []
+        library, missing = [], self.unifideck.missing
         for g in games:
             game_id = str(g["id"])
             if re.fullmatch(r"[1-9]\d{0,19}", game_id) and str(g["name"]).strip():
-                library.append({**g, "id": game_id, "name": str(g["name"]).strip(), "installed": bool(g.get("installed"))})
+                library.append({**g, "id": game_id, "name": str(g["name"]).strip(),
+                                "installed": bool(g.get("installed")) and (bool(g.get("steam")) or g["app"] not in missing)})
+        self._sent = games
         self.library = library
         self.hidden = sorted({int(app) for app in hidden})
         self._by_id = {g["id"]: g for g in library}
@@ -173,13 +224,18 @@ class Games:
         self._steam = True
         if not isinstance(games, list) or not games and self.library:
             return  # Steam is still loading
+        await self._run(self.unifideck.look)
+        if self._changed(games, hidden or ()):
+            await self._run(self._write, "library.json", {"games": self.library, "hidden": self.hidden})
+            await self._tell()
+
+    def _changed(self, games, hidden) -> bool:
         before = self.library, self.hidden
-        self._take(games, hidden or ())
+        self._take(games, hidden)
         if (self.library, self.hidden) == before:
-            return
+            return False
         self._told = (None, 0.0, b"", "")
-        await self._run(self._write, "library.json", {"games": self.library, "hidden": self.hidden})
-        await self._tell()
+        return True
 
     def _write(self, name: str, data):
         os.makedirs(self._dir, exist_ok=True)
@@ -187,6 +243,85 @@ class Games:
         with open(path + ".tmp", "w") as f:
             json.dump(data, f)
         os.replace(path + ".tmp", path)
+
+    # -- Rubylight's list ----------------------------------------------------
+    async def _keep_up(self):
+        """Has Unifideck put a game on the PC or taken one off, and is Rubylight's list still right?"""
+        last = None
+        while True:
+            try:
+                if await self._run(self.unifideck.look) and self._changed(self._sent, self.hidden):
+                    await self._tell()
+                now = self._to_leave_out()
+                # Steam and Unifideck take a while to start, and to put a game on: only what stays so counts.
+                wrong = now != self._listed or now is None and self._list
+                if now == last and wrong and time.monotonic() > self._list_trouble[1]:
+                    await self._tell_rubylight()
+                    await self._tell()
+                last = now
+            except Exception:
+                decky.logger.exception("Games: keeping up with Unifideck failed")
+            await asyncio.sleep(_KEEP_UP)
+
+    def _to_leave_out(self):
+        """(which non-Steam games Rubylight is to leave out, which of those are Unifideck's). None: it isn't to list any for us."""
+        if not self.lists:
+            return None
+        known, gone = self.unifideck.games or {}, self.unifideck.missing
+        # One that Unifideck no longer speaks of hasn't come here for that: its shop may only be signed out.
+        here = {g["app"] for g in self.library}
+        gone |= {app for app in self._list.get("gone", ()) if app not in known and app in here}
+        return gone | {app for app in self.hidden if app >= _SHORTCUT}, gone
+
+    async def _tell_rubylight(self) -> None:
+        async with self._listing:
+            now = self._to_leave_out()
+            try:
+                if now is not None and self.unifideck.games is None and not self._list.get("gone"):
+                    raise rubylight.Trouble("Unifideck's list of games can't be read, so nothing was changed")
+                if now is not None and not self._sent:
+                    raise rubylight.Trouble("Steam's library hasn't been read yet")
+                if now is not None or self._list:
+                    await self._run(self._match, now)
+                self._listed, self._list_trouble = now, ("", 0.0)
+            except rubylight.Trouble as exc:
+                self._list_trouble = (str(exc), time.monotonic() + _LIST_AGAIN)
+                decky.logger.warning(f"Games: Rubylight's list: {exc}")
+
+    def _match(self, now) -> None:
+        """Rubylight's list as it should be `now`, or for None as it was. What the owner had it leave out stays out."""
+        out, gone = now or ((), ())
+        on, left_out = self.host.shortcuts()
+        done = self._list or {"was": on, "ours": []}
+        ours = {str(app) for app in done["ours"]}
+        # Ours are only ever numbers by themselves.
+        theirs = [e for e in left_out if isinstance(e, dict) or str(e) not in ours]
+        new = sorted(app for app in out if str(app) not in {str(e) for e in theirs})
+        want = (True if now else done["was"]), theirs + [str(app) for app in new]
+        # Written down before it is done, or after a crash it would look like the owner's.
+        self._keep_list({"was": done["was"], "ours": sorted({*done["ours"], *new}), "gone": sorted(gone)})
+        if (on, [str(e) for e in left_out]) != (want[0], [str(e) for e in want[1]]):
+            self.host.set_shortcuts(*want)
+            decky.logger.info(f"Games: Rubylight lists the non-Steam games but {len(new)}" if now else "Games: Rubylight's list is as it was")
+        self._keep_list({"was": done["was"], "ours": new, "gone": sorted(gone)} if now else {})
+
+    def _keep_list(self, done: dict) -> None:
+        self._list = done
+        if done:
+            self._write("list.json", done)
+        else:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(os.path.join(self._dir, "list.json"))
+
+    def _how_the_list_is(self) -> str:
+        """For the panel."""
+        if self._list_trouble[0] or not self.lists:
+            return self._list_trouble[0]
+        if self._listed is None:
+            return ""
+        shortcuts = [g for g in self.library if not g.get("steam")]
+        out = sum(1 for g in shortcuts if g["app"] in self._listed[0])
+        return f"{len(shortcuts) - out} in Rubylight's list" + (f", and {out} left out as they aren't installed" if out else "")
 
     # -- Harbour -------------------------------------------------------------
     async def _hello(self, request, rest):

@@ -17,11 +17,14 @@ export interface GamesState {
   trouble: string;
   can_pair: boolean;
   pairing: boolean;
+  shortcuts: boolean; // whether the non-Steam games here are kept in Rubylight's list
+  listing: string; // how that is going
 }
 
 export const gamesState = callable<[], GamesState>("games_state");
 export const gamesSet = callable<[enabled: boolean], GamesState>("games_set");
 export const gamesPairing = callable<[enabled: boolean], GamesState>("games_pairing");
+export const gamesShortcuts = callable<[enabled: boolean], GamesState>("games_shortcuts");
 const sendLibrary = callable<[games: Game[], hidden: number[]], void>("games_library");
 const answer = callable<[token: string, value: unknown], void>("games_answer");
 
@@ -63,7 +66,8 @@ function readLibrary(): { games: Game[]; hidden: number[] } {
     const id = get<string>(() => String(a.gameid));
     if (!name || !id || !KINDS.includes(a.app_type)) continue;
     if (get(() => collectionStore.BIsHidden(a.appid))) {
-      if (get(() => a.installed)) hidden.push(a.appid); // the only ones Rubylight has in its list
+      // Rubylight can have these in its list all the same. It never has a Steam game that isn't installed.
+      if (a.app_type === SHORTCUT || get(() => a.installed)) hidden.push(a.appid);
       continue;
     }
     const steam = a.app_type !== SHORTCUT;

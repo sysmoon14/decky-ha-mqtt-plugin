@@ -1,9 +1,10 @@
 """What this plugin needs of Rubylight, the program on this PC that Moonlight and Harbour stream from.
 
 - Its certificate, and which devices are paired with it, so that whoever may play may also ask us (listener.py).
-- Its web page, on this machine only, to let a new device in. That takes the whole sign-in: Rubylight has no smaller key for
-  it. It is read from the file Rubylight's setup left it in (or the owner put it in) at the moment somebody presses "Let it
-  in", used for that, and never kept, logged or shown.
+- Its web page, on this machine only, to let a new device in, and to say which non-Steam games belong in its list. That takes
+  the sign-in: a key of Rubylight's that may change one setting may change them all, so it would be no safer. It is read from
+  the file Rubylight's setup left it in (or the owner put it in) when it is needed, used for that, and never kept, logged or
+  shown.
 """
 
 import base64
@@ -171,6 +172,23 @@ class Host:
         })
         if answer.get("status") not in (True, "true"):
             raise Trouble("Rubylight didn't let it in: try again")
+
+    # -- its list of games ---------------------------------------------------
+    def shortcuts(self) -> tuple:
+        """Whether Rubylight lists non-Steam games (None: nobody has said), and what it leaves out of its list."""
+        settings = self._call("GET", "/api/config")
+        if settings.get("status") is not True:
+            raise Trouble("Rubylight's settings can't be read")
+        out = settings.get("steam_exclude_games")
+        if not isinstance(out, list):  # somebody may have typed "570, 730"
+            out = [e.strip() for e in str("" if out is None else out).split(",") if e.strip()]
+        return settings.get("steam_include_shortcuts"), out
+
+    def set_shortcuts(self, on, out: list) -> None:
+        """Both at once, or it could list every one of them in between. It takes them up within a minute, or after a stream."""
+        answer = self._call("PATCH", "/api/config", {"steam_include_shortcuts": on, "steam_exclude_games": out or None})
+        if answer.get("status") is not True:
+            raise Trouble("Rubylight didn't take the change to its list")
 
 
 class _Stay(urllib.request.HTTPRedirectHandler):

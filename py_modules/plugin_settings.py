@@ -26,6 +26,8 @@ DEFAULTS = {
     "games_enabled": False,
     # Letting a new TV in with one press, with the sign-in for Rubylight's page (rubylight.py).
     "games_pairing": False,
+    # Keeping the non-Steam games that are installed in Rubylight's list, with that same sign-in.
+    "games_shortcuts": False,
 }
 
 

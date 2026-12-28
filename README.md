@@ -253,13 +253,21 @@ change anything on the PC.
 
 **Pair a new TV with one press** is a second switch, off by default: a TV that wants in then asks on
 this PC, instead of you typing its number into Rubylight's page. The number goes over your home network
-to do that. Rubylight has no smaller key for that
-than the whole sign-in for its page, so the plugin reads it from `~/.config/rubylight/console-login`
-(one line, `name:password`) when you press "Let it in", and at no other time. Without that file the
-switch isn't shown.
+to do that.
 
-To see non-Steam games in Moonlight as well, turn on Rubylight's own setting for them
-(`steam_include_shortcuts`).
+**Stream my non-Steam games** is a third, off by default as well. By itself Rubylight lists Steam's games
+only. Its own setting for the others (`steam_include_shortcuts`) lists every one Steam has, and with
+[Unifideck](https://github.com/mubaraknumann/unifideck) most of those may be games that aren't installed.
+With this on, the plugin turns that setting on and has Rubylight leave out Unifideck's games that aren't on
+the PC and non-Steam games you hid in Steam. It follows as you install and remove them; Rubylight's list
+changes about a minute later, or once nobody is streaming. Harbour and Moonlight both see the same list.
+What you left out yourself (`steam_exclude_games`, or a game you deleted on Rubylight's page) stays out.
+Switching it off puts both settings back.
+
+The last two need the sign-in for Rubylight's page. The plugin reads it from
+`~/.config/rubylight/console-login` (one line, `name:password`): when you press "Let it in", and with the
+third switch on also when it starts and when that list has to change. It is never stored elsewhere or
+logged. Without that file the two switches aren't shown.
 
 ## Building from source
 

@@ -301,6 +301,193 @@ class GamesTest(unittest.IsolatedAsyncioTestCase):
             let_in.assert_not_called()
 
 
+class ListTest(unittest.IsolatedAsyncioTestCase):
+    """Keeping Rubylight's list to the non-Steam games that are here."""
+
+    MINE = {"id": "1", "app": 3000000001, "name": "Mine", "installed": True, "steam": False}
+    HERE = {"id": "2", "app": 3000000002, "name": "Here", "installed": True, "steam": False}
+    AWAY = {"id": "3", "app": 3000000003, "name": "Away", "installed": True, "steam": False}  # to Steam they all are
+
+    async def asyncSetUp(self):
+        self.home = Path(tempfile.mkdtemp())
+        self.settings = {**plugin_settings.DEFAULTS, "games_enabled": True}
+        for what in (
+            mock.patch.multiple(decky, DECKY_USER_HOME=str(self.home), DECKY_PLUGIN_SETTINGS_DIR=str(self.home / "set")),
+            mock.patch.object(plugin_settings, "SETTINGS_FILE", str(self.home / "set/settings.json")),
+            mock.patch.object(games, "_KEEP_UP", 0.02),
+            mock.patch.object(rubylight.Host, "_call", self.rubylight),
+        ):
+            what.start()
+            self.addCleanup(what.stop)
+        self.conf, self.said, self.down = {"port": 48123}, [], False
+        self.unifideck({"epic": [(self.HERE, True), (self.AWAY, False)], "gog": []})
+        await self.begin()
+
+    async def begin(self):
+        self.games = games.Games(asyncio.get_running_loop(), lambda: self.settings)
+        self.games.listener.start = mock.AsyncMock()
+        await self.games.start()
+        self.addAsyncCleanup(self.games.stop)
+        await self.games.set_library([dict(OVER), dict(GONE), dict(self.MINE), dict(self.HERE), dict(self.AWAY)])
+
+    def rubylight(self, method, path, data=None):
+        """Its settings page: what isn't set is left out, and null sets it back."""
+        if self.down:
+            raise rubylight.Trouble("Rubylight isn't answering")
+        self.assertEqual(path, "/api/config")
+        if method == "GET":
+            return {"status": True, **self.conf}
+        self.said.append(data)
+        self.conf = {k: v for k, v in {**self.conf, **data}.items() if v is not None}
+        return {"status": True, "restart_required": False, "warning": None}
+
+    def unifideck(self, shops, raw=None):
+        folder = self.home / ".local/share/unifideck"
+        folder.mkdir(parents=True, exist_ok=True)
+        # as it writes them: with a sign
+        made = {shop: [{"app_id": g["app"] - (1 << 32), "installed": here} for g, here in all_] for shop, all_ in shops.items()}
+        (folder / "new").write_text(json.dumps({"libraries": made}) if raw is None else raw)
+        (folder / "new").replace(folder / "library_cache.json")
+
+    def out(self):
+        return self.conf.get("steam_exclude_games")
+
+    async def until(self, true):
+        for _ in range(200):
+            if true():
+                return
+            await asyncio.sleep(0.02)
+        self.fail("it never happened")
+
+    async def test_nothing_is_done_unless_the_owner_says_so(self):
+        await asyncio.sleep(0.2)
+        self.assertEqual(self.said, [])
+        self.assertEqual((self.games.state()["shortcuts"], self.games.state()["listing"]), (False, ""))
+
+    async def test_harbour_is_not_told_that_a_game_is_here_when_it_is_not(self):
+        self.assertEqual([g["name"] for g in self.games.library if g["installed"]], ["over the hill", "Mine", "Here"])
+        self.unifideck({"epic": [(self.HERE, True), (self.AWAY, True)]})
+        await self.until(lambda: self.games._by_id["3"]["installed"])
+
+    async def test_on_and_off(self):
+        await self.games.turn_shortcuts(True)
+        self.assertEqual(self.said, [{"steam_include_shortcuts": True, "steam_exclude_games": ["3000000003"]}])  # in one go
+        self.assertEqual(self.games.state()["listing"], "2 in Rubylight's list, and 1 left out as they aren't installed")
+        await asyncio.sleep(0.2)
+        self.assertEqual(len(self.said), 1)  # nothing changed
+        await self.games.turn_shortcuts(False)
+        self.assertEqual(self.conf, {"port": 48123})
+        self.assertFalse((self.home / "set/games/list.json").exists())
+
+    async def test_it_follows_what_comes_and_goes(self):
+        await self.games.turn_shortcuts(True)
+        self.unifideck({"epic": [(self.HERE, True), (self.AWAY, True)]})
+        await self.until(lambda: self.out() is None)
+        self.unifideck({"epic": [(self.HERE, False), (self.AWAY, True)]})
+        await self.until(lambda: self.out() == ["3000000002"])
+        self.assertTrue(self.conf["steam_include_shortcuts"])
+
+    async def test_what_the_owner_left_out_stays_out(self):
+        self.conf["steam_exclude_games"] = ["570", {"id": 400, "name": "Portal"}, "3000000003"]
+        await self.games.turn_shortcuts(True)
+        self.conf["steam_exclude_games"].append("3000000001")
+        self.unifideck({"epic": [(self.HERE, False), (self.AWAY, True)]})
+        theirs = ["570", {"id": 400, "name": "Portal"}, "3000000003", "3000000001"]
+        await self.until(lambda: self.out() == theirs + ["3000000002"])
+        await self.games.turn_shortcuts(False)
+        self.assertEqual(self.out(), theirs)
+
+    async def test_a_list_somebody_typed(self):
+        self.conf.update(steam_exclude_games="570, 730", steam_include_shortcuts=True)
+        await self.games.turn_shortcuts(True)
+        self.assertEqual(self.out(), ["570", "730", "3000000003"])
+        await self.games.turn_shortcuts(False)
+        self.assertEqual((self.out(), self.conf["steam_include_shortcuts"]), (["570", "730"], True))  # as it was
+        self.conf["steam_exclude_games"] = 570
+        await self.games.turn_shortcuts(True)
+        self.assertEqual(self.out(), ["570", "3000000003"])
+
+    async def test_hidden_ones_are_left_out(self):
+        await self.games.turn_shortcuts(True)
+        await self.games.set_library([dict(OVER), dict(self.HERE), dict(self.AWAY)], [570, self.MINE["app"]])
+        await self.until(lambda: self.out() == ["3000000001", "3000000003"])
+        await self.games.set_library([dict(OVER), dict(self.MINE), dict(self.HERE), dict(self.AWAY)], [570])
+        await self.until(lambda: self.out() == ["3000000003"])
+
+    async def test_a_shop_that_is_signed_out_brings_nothing_back(self):
+        await self.games.turn_shortcuts(True)
+        for left in ({"epic": []}, {}):
+            self.unifideck(left)
+            await asyncio.sleep(0.2)
+            self.assertEqual(self.out(), ["3000000003"])
+        self.unifideck({}, raw="{")
+        await asyncio.sleep(0.2)
+        self.assertEqual(self.out(), ["3000000003"])
+        await self.games.stop()
+        await self.begin()  # nor after a restart
+        await asyncio.sleep(0.2)
+        self.assertEqual(self.out(), ["3000000003"])
+
+    async def test_nothing_is_changed_when_unifideck_cannot_be_read(self):
+        self.unifideck({}, raw="{")
+        await self.games.turn_shortcuts(True)
+        self.assertEqual(self.said, [])
+        self.assertIn("can't be read", self.games.state()["listing"])
+
+    async def test_without_unifideck_they_are_all_the_owners(self):
+        shutil.rmtree(self.home / ".local/share/unifideck")
+        await self.games.turn_shortcuts(True)
+        self.assertEqual(self.said, [{"steam_include_shortcuts": True, "steam_exclude_games": None}])
+        self.assertEqual(self.games.state()["listing"], "3 in Rubylight's list")
+
+    async def test_rubylight_is_left_alone_for_a_while_after_a_no(self):
+        self.down = True
+        with mock.patch.object(games, "_LIST_AGAIN", 0.3):
+            await self.games.turn_shortcuts(True)
+            self.assertEqual(self.games.state()["listing"], "Rubylight isn't answering")
+            self.down = False
+            await asyncio.sleep(0.1)
+            self.assertEqual(self.said, [])
+            await self.until(lambda: self.out() == ["3000000003"])
+            self.down = True
+            await self.games.turn_shortcuts(False)
+            self.assertEqual(self.out(), ["3000000003"])
+            self.down = False
+            await self.until(lambda: self.conf == {"port": 48123})  # it is undone in the end
+            await self.games.turn_shortcuts(True)
+            self.down = True
+            await self.games.turn_shortcuts(False)
+            await self.games.stop()
+            self.down = False
+            await self.begin()
+            await self.until(lambda: self.conf == {"port": 48123})  # after a restart too
+
+    async def test_a_crash_half_way_does_not_make_ours_the_owners(self):
+        with mock.patch.object(rubylight.Host, "set_shortcuts", autospec=True) as set_shortcuts:
+            real = self.rubylight
+
+            def crash(host, on, out):
+                real("PATCH", "/api/config", {"steam_include_shortcuts": on, "steam_exclude_games": out})
+                raise OSError("gone")
+
+            set_shortcuts.side_effect = crash
+            with self.assertRaises(OSError):
+                await self.games.turn_shortcuts(True)
+        await self.games.stop()
+        await self.begin()
+        await self.games.turn_shortcuts(False)
+        self.assertEqual(self.conf, {"port": 48123})
+
+    async def test_switching_the_games_off_or_taking_the_plugin_off_undoes_it(self):
+        await self.games.turn_shortcuts(True)
+        await self.games.turn(False)
+        self.assertEqual(self.conf, {"port": 48123})
+        await self.games.turn(True)
+        self.assertEqual(self.out(), ["3000000003"])
+        await self.games.forget()
+        self.assertEqual(self.conf, {"port": 48123})
+
+
 class AboutTest(unittest.TestCase):
     def test_titles(self):
         for a, b in (("Mario Kart™ World", "mario kart world"), ("Hades - Game of the Year Edition", "Hades"), ("Death Stranding (2019)", "DEATH STRANDING"),
@@ -345,7 +532,7 @@ class PageTest(unittest.TestCase):
                 self.end_headers()
                 self.wfile.write(json.dumps(reply).encode())
 
-            do_GET = do_POST = answer
+            do_GET = do_POST = do_PATCH = answer
 
             def log_message(self, *a):
                 pass
@@ -374,6 +561,17 @@ class PageTest(unittest.TestCase):
             self.replies[("GET", "/api/clients/pending")] = (200, {"requests": waiting})
             with self.assertRaisesRegex(rubylight.Trouble, "Try again"):
                 self.host.let_in("0412", "TV", "10.0.0.9")
+
+    def test_its_list_of_games(self):
+        self.replies = {("GET", "/api/config"): (200, {"status": True, "steam_exclude_games": ["570"]}), ("PATCH", "/api/config"): (200, {"status": True})}
+        self.assertEqual(self.host.shortcuts(), (None, ["570"]))
+        self.host.set_shortcuts(True, ["570", "3000000003"])
+        self.assertEqual(self.said[-1][:3], ("PATCH", "/api/config", {"steam_include_shortcuts": True, "steam_exclude_games": ["570", "3000000003"]}))
+        self.replies = {("GET", "/api/config"): (200, {}), ("PATCH", "/api/config"): (200, {"status": False})}
+        with self.assertRaises(rubylight.Trouble):
+            self.host.shortcuts()
+        with self.assertRaises(rubylight.Trouble):
+            self.host.set_shortcuts(None, [])
 
     def test_what_can_go_wrong(self):
         ask = ("GET", "/api/clients/pending")

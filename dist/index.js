@@ -88,6 +88,7 @@ function FaVolumeUp (props) {
 const gamesState = callable("games_state");
 const gamesSet = callable("games_set");
 const gamesPairing = callable("games_pairing");
+const gamesShortcuts = callable("games_shortcuts");
 const sendLibrary = callable("games_library");
 const answer = callable("games_answer");
 const SHORTCUT = 1073741824; // a non-Steam game
@@ -112,8 +113,9 @@ function readLibrary() {
         if (!name || !id || !KINDS.includes(a.app_type))
             continue;
         if (get(() => collectionStore.BIsHidden(a.appid))) {
-            if (get(() => a.installed))
-                hidden.push(a.appid); // the only ones Rubylight has in its list
+            // Rubylight can have these in its list all the same. It never has a Steam game that isn't installed.
+            if (a.app_type === SHORTCUT || get(() => a.installed))
+                hidden.push(a.appid);
             continue;
         }
         const steam = a.app_type !== SHORTCUT;
@@ -436,6 +438,10 @@ function Content() {
                             } }) }), games.enabled && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Status", children: gamesText(games) }) })), games.enabled && games.can_pair && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: "Pair a new TV with one press", description: "Asks here when a TV with Harbour wants in, instead of you typing its number. Uses the sign-in for Rubylight's page that is saved on this PC", checked: games.pairing, onChange: (value) => {
                                 setGames({ ...games, pairing: value });
                                 gamesPairing(value).then(setGames).catch(() => { });
+                            } }) })), games.enabled && games.can_pair && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: "Stream my non-Steam games", description: games.listing ||
+                                "Keeps the ones that are installed in Rubylight's list, for Harbour and Moonlight, and the rest out of it. Uses the same sign-in", checked: games.shortcuts, onChange: (value) => {
+                                setGames({ ...games, shortcuts: value, listing: "" });
+                                gamesShortcuts(value).then(setGames).catch(() => { });
                             } }) }))] })), SP_JSX.jsxs(DFL.PanelSection, { title: "Volume Buttons (+/-)", children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: "+/- buttons & MQTT events", description: "Replaces the Game Mode volume slider with +/- buttons and publishes every press via MQTT (even at max volume or while muted)", checked: buttonsEnabled, onChange: handleButtonsToggle }) }), buttonsEnabled && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Last press", children: lastButton || "—" }) })), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ButtonItem, { layout: "below", onClick: handleWireplumberRestart, children: "Restart audio service" }) }), buttonsMsg && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Status", children: buttonsMsg }) }))] }), SP_JSX.jsxs(DFL.PanelSection, { title: "Plugin", children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Version", children: update
                                 ? update.update_available
                                     ? `${update.current} → ${update.latest} available`
