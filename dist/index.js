@@ -102,13 +102,20 @@ function get(f) {
         return undefined;
     }
 }
+const everything = () => get(() => [...appStore.allApps]) ?? [];
 function readLibrary() {
     const games = [];
-    for (const a of get(() => [...appStore.allApps]) ?? []) {
+    const hidden = [];
+    for (const a of everything()) {
         const name = get(() => a.display_name);
         const id = get(() => String(a.gameid));
-        if (!name || !id || !KINDS.includes(a.app_type) || get(() => collectionStore.BIsHidden(a.appid)))
+        if (!name || !id || !KINDS.includes(a.app_type))
             continue;
+        if (get(() => collectionStore.BIsHidden(a.appid))) {
+            if (get(() => a.installed))
+                hidden.push(a.appid); // the only ones Rubylight has in its list
+            continue;
+        }
         const steam = a.app_type !== SHORTCUT;
         games.push({
             id,
@@ -126,7 +133,43 @@ function readLibrary() {
         });
     }
     // always in the same order, so that the backend can tell when something changed
-    return games.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    return { games: games.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)), hidden };
+}
+// The part of a SteamID that says whose it is: 0 is nobody's.
+const account = (id) => get(() => Number(BigInt.asUintN(32, BigInt(String(id))))) ?? 0;
+// A game's details as the Steam client has them now. What Steam's own interface has loaded can be old.
+const freshDetails = (app) => new Promise((done) => {
+    let hook;
+    let over = false;
+    const end = (details) => {
+        if (over)
+            return;
+        over = true;
+        clearTimeout(limit);
+        setTimeout(() => get(() => hook?.unregister?.())); // it may answer before there is a hook
+        done(details);
+    };
+    const limit = setTimeout(end, 2500);
+    hook = get(() => SteamClient.Apps.RegisterForAppDetails(app, end));
+    if (!hook)
+        end();
+});
+// The games here that can't be played just now, because others in the Steam Family are playing every copy there is, and who
+// has the last one if Steam knows their name.
+async function readTaken() {
+    const taken = {};
+    if (get(() => !App.BIsInFamilyGroup()))
+        return taken;
+    const me = account(get(() => App.m_CurrentUser.strSteamID));
+    const here = everything().filter((a) => a.app_type !== SHORTCUT && KINDS.includes(a.app_type) && get(() => a.installed));
+    await Promise.all(here.map(async (a) => {
+        const who = account((await freshDetails(a.appid))?.strLockedBySteamID);
+        if (!who || who === me)
+            return;
+        const friend = get(() => friendStore.GetFriendState(who));
+        taken[String(a.gameid)] = (get(() => friend.persona.m_bInitialized) && get(() => friend.display_name)) || "";
+    }));
+    return taken;
 }
 function Ask({ name, pin, done, closeModal }) {
     return (SP_JSX.jsx(DFL.ConfirmModal, { strTitle: `Let ${name} play games from this PC?`, strDescription: `${name} shows the number ${pin}. Only say yes if you are setting it up now: it will see this PC's games and screen, and can control it.`, strOKButtonText: "Let it in", strCancelButtonText: "Not now", onOK: () => done(true), onCancel: () => done(false), closeModal: closeModal }));
@@ -147,9 +190,13 @@ function startGames() {
     const quiet = (what) => void what.catch((e) => console.error("mqtt-status: games", e));
     // -- the library --
     const report = () => {
-        if (enabled)
-            quiet(sendLibrary(readLibrary()));
+        if (!enabled)
+            return;
+        const { games, hidden } = readLibrary();
+        quiet(sendLibrary(games, hidden));
     };
+    // Who is playing what changes by the minute, so that's looked at when a TV asks.
+    const look = (token) => quiet(readTaken().then((taken) => answer(token, taken)));
     let soon;
     const reportSoon = (ms = 10000) => {
         if (soon)
@@ -203,6 +250,7 @@ function startGames() {
         ["games_read", addEventListener("games_read", () => { enabled = true; report(); })],
         ["games_changed", addEventListener("games_changed", (s) => { enabled = s.enabled; })],
         ["game_about", addEventListener("game_about", (t, app) => about(t, app))],
+        ["games_taken", addEventListener("games_taken", look)],
         ["pair_ask", addEventListener("pair_ask", ask)],
         ["pair_over", addEventListener("pair_over", () => question?.Close?.())],
         ["pair_failed", addEventListener("pair_failed", (why) => {
@@ -213,7 +261,7 @@ function startGames() {
     const hook = get(() => SteamClient.Apps.RegisterForAppOverviewChanges(() => reportSoon()));
     // Steam fills its library in over the first few seconds.
     const begin = (tries = 0) => {
-        if (!readLibrary().length && tries < 60) {
+        if (!readLibrary().games.length && tries < 60) {
             later(2000, () => begin(tries + 1));
             return;
         }

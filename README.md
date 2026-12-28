@@ -240,6 +240,8 @@ are installed; this plugin adds the rest of the Steam library:
 
 - every game, installed or not, non-Steam games too, with when and how long you played. Games you hid in
   Steam stay hidden;
+- which installed games can't be played just now, because somebody else in your Steam Family is playing
+  the last copy, and who that is if Steam knows their name;
 - covers, wide pictures and logos, your own (e.g. from SteamGridDB) before Steam's, at a size for a TV;
 - what a game is about: from Steam, or for a non-Steam game from Steam's store or Wikipedia, looked up
   by its title the first time you open it.
@@ -250,7 +252,8 @@ Rubylight. Unpair one there and it is out here too. Nothing asked over that port
 change anything on the PC.
 
 **Pair a new TV with one press** is a second switch, off by default: a TV that wants in then asks on
-this PC, instead of you typing its number into Rubylight's page. Rubylight has no smaller key for that
+this PC, instead of you typing its number into Rubylight's page. The number goes over your home network
+to do that. Rubylight has no smaller key for that
 than the whole sign-in for its page, so the plugin reads it from `~/.config/rubylight/console-login`
 (one line, `name:password`) when you press "Let it in", and at no other time. Without that file the
 switch isn't shown.

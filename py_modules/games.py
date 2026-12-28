@@ -2,8 +2,8 @@
 
 Rubylight puts the games that are installed in its own list, for Moonlight and Harbour alike, and starts and closes them
 through Steam. This gives Harbour what that list hasn't got: the whole library as Steam's own interface has it (games that
-aren't installed too, non-Steam games too, hidden ones left out), Steam's pictures or the owner's own at a size for a TV, and
-what a game is about. The frontend reads the library and hands it over; the listener passes it on, to paired devices only.
+aren't installed too, non-Steam games too, hidden ones left out), which of them can't be played just now because somebody
+else in the Steam Family has every copy, Steam's pictures or the owner's own at a size for a TV, and what a game is about. The frontend reads the library and hands it over; the listener passes it on, to paired devices only.
 It is also how a new TV gets in with one press on the PC rather than a PIN typed there.
 """
 
@@ -28,6 +28,8 @@ from proc_env import user_env
 
 _PAIR_WAIT = 120
 _ABOUT_WAIT = 12
+_LOOK_WAIT = 4
+_LOOK_AGAIN = 8
 _ART_AGAIN = 300
 # After "Not now", the same device isn't asked about again for this long.
 _PAIR_AGAIN = 120
@@ -38,7 +40,8 @@ _FIT = "scale='min({w},iw)':'min({h},ih)':force_original_aspect_ratio=decrease"
 _MADE = {
     "cover": (_FIT.format(w=400, h=600), "jpg"),
     "wide": (_FIT.format(w=920, h=430), "jpg"),
-    "hero": (_FIT.format(w=1920, h=1080), "jpg"),
+    # Behind everything, so the middle of it: much wider than a TV, it would be low and soft if it were shown whole.
+    "hero": ("crop='min(iw,ih*16/9)':'min(ih,iw*9/16)',scale='min(1920,iw)':-2", "jpg"),
     "logo": (_FIT.format(w=800, h=400), "png"),
 }
 
@@ -72,9 +75,12 @@ class Games:
             getattr(decky, "DECKY_PLUGIN_RUNTIME_DIR", None) or decky.DECKY_PLUGIN_SETTINGS_DIR, "games"
         )
         self.library = []  # as the frontend sent it
+        self.hidden = []  # what Rubylight knows the hidden ones by: it lists those that are installed all the same
+        self._taken = (float("-inf"), {})  # when it was looked at, {id of a game with no copy left just now: who has the last}
+        self._looking = asyncio.Lock()
         self._by_id = {}
         self._steam = False  # whether the frontend has spoken: it can be asked things
-        self._pictures = (None, 0.0, {})  # (library, when, {id: which pictures there are})
+        self._told = (None, 0.0, b"", "")  # (library, when, the answer, its mark)
         self._making = asyncio.Semaphore(4)
         self._asked = {}  # token -> Future, answers from the frontend
         self._pairing = False
@@ -85,6 +91,7 @@ class Games:
             {
                 ("GET", ""): (self._hello, "anyone"),
                 ("GET", "library"): (self._library, "paired"),
+                ("GET", "now"): (self._now, "paired"),
                 ("GET", "art"): (self._art, "paired"),
                 ("GET", "about"): (self._about, "paired"),
                 ("POST", "pair"): (self._pair, "anyone"),
@@ -146,29 +153,32 @@ class Games:
     def _load(self):
         try:
             with open(os.path.join(self._dir, "library.json")) as f:
-                self._take(json.load(f))
+                kept = json.load(f)
+            self._take(kept["games"], kept["hidden"])
         except (OSError, ValueError, KeyError, TypeError):
             pass  # the first time
 
-    def _take(self, games):
+    def _take(self, games, hidden):
         library = []
         for g in games:
             game_id = str(g["id"])
             if re.fullmatch(r"[1-9]\d{0,19}", game_id) and str(g["name"]).strip():
                 library.append({**g, "id": game_id, "name": str(g["name"]).strip(), "installed": bool(g.get("installed"))})
         self.library = library
+        self.hidden = sorted({int(app) for app in hidden})
         self._by_id = {g["id"]: g for g in library}
 
-    async def set_library(self, games) -> None:
-        """From the frontend: every game Steam shows, whenever something about them changed."""
+    async def set_library(self, games, hidden=()) -> None:
+        """From the frontend: every game Steam shows, whenever something about them changed, and which it has been told to hide."""
         self._steam = True
         if not isinstance(games, list) or not games and self.library:
             return  # Steam is still loading
-        before = self.library
-        self._take(games)
-        if self.library == before:
+        before = self.library, self.hidden
+        self._take(games, hidden or ())
+        if (self.library, self.hidden) == before:
             return
-        await self._run(self._write, "library.json", self.library)
+        self._told = (None, 0.0, b"", "")
+        await self._run(self._write, "library.json", {"games": self.library, "hidden": self.hidden})
         await self._tell()
 
     def _write(self, name: str, data):
@@ -184,25 +194,43 @@ class Games:
             raise Refused(404)
         return {"harbour": 2, "name": self._settings().get("device_name", ""), "pairs": self.pairs}
 
-    async def _library(self, request, rest):
+    async def _all(self):
         """Every game, with "app": Rubylight calls it steam:<app>, and "art": which pictures there are, and a mark that changes
-        with them ("chl-1a2b3c": a cover, a hero and a logo)."""
-        library, when, pictures = self._pictures
+        with them ("chl-1a2b3c": a cover, a hero and a logo). Then a mark for all of that together."""
+        library, when, body, tag = self._told
         if library is not self.library or time.monotonic() - when > _ART_AGAIN:
-            library = self.library
+            library, hidden = self.library, self.hidden
             pictures = await self._run(self._look_for_pictures, library)
-            self._pictures = (library, time.monotonic(), pictures)
-        games = []
-        for g in library:
-            game = {"id": g["id"], "app": g["app"], "name": g["name"], "art": pictures.get(g["id"])}
-            for key in ("sort", "installed", "played", "minutes", "released", "score", "couch", "steam"):
-                game[key] = g.get(key)
-            games.append({k: v for k, v in game.items() if v})
-        answer = {"games": games}
-        tag = hashlib.sha256(json.dumps(answer).encode()).hexdigest()[:20]
+            games = []
+            for g in library:
+                game = {"id": g["id"], "app": g["app"], "name": g["name"], "art": pictures.get(g["id"])}
+                for key in ("sort", "installed", "played", "minutes", "released", "score", "couch", "steam"):
+                    game[key] = g.get(key)
+                games.append({k: v for k, v in game.items() if v})
+            body = json.dumps({"games": games, "hidden": hidden}, ensure_ascii=False, separators=(",", ":")).encode()
+            tag = hashlib.sha256(body).hexdigest()[:20]
+            if library is self.library:
+                self._told = (library, time.monotonic(), body, tag)
+        return body, tag
+
+    async def _library(self, request, rest):
+        body, tag = await self._all()
         if request.headers.get("if-none-match", "").strip('"') == tag:
             raise Refused(304)
-        return json.dumps(answer, ensure_ascii=False, separators=(",", ":")).encode(), "application/json", tag
+        return body, "application/json", tag
+
+    async def _now(self, request, rest):
+        """What changes from one minute to the next, and whether the rest is still what it was."""
+        return {"library": (await self._all())[1], "taken": await self._in_use()}
+
+    async def _in_use(self) -> dict:
+        """The games here that others in the Steam Family are playing every copy of, and who has the last. Only Steam knows."""
+        async with self._looking:  # one look does for everybody who asks at about the same time
+            if self._steam and time.monotonic() - self._taken[0] > _LOOK_AGAIN:
+                said = await self._ask("games_taken", _LOOK_WAIT)
+                taken = {str(k): " ".join(str(v or "").split())[:40] for k, v in said.items()} if isinstance(said, dict) else {}
+                self._taken = (time.monotonic(), taken)
+            return self._taken[1]
 
     @staticmethod
     def _look_for_pictures(library) -> dict:

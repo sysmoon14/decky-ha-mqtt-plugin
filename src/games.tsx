@@ -3,10 +3,12 @@
 import { ConfirmModal, Navigation, Router, showModal } from "@decky/ui";
 import { addEventListener, callable, removeEventListener, toaster } from "@decky/api";
 
+declare const App: any;
 declare const SteamClient: any;
 declare const appStore: any;
 declare const appDetailsStore: any;
 declare const collectionStore: any;
+declare const friendStore: any;
 
 export interface GamesState {
   enabled: boolean;
@@ -20,7 +22,7 @@ export interface GamesState {
 export const gamesState = callable<[], GamesState>("games_state");
 export const gamesSet = callable<[enabled: boolean], GamesState>("games_set");
 export const gamesPairing = callable<[enabled: boolean], GamesState>("games_pairing");
-const sendLibrary = callable<[games: Game[]], void>("games_library");
+const sendLibrary = callable<[games: Game[], hidden: number[]], void>("games_library");
 const answer = callable<[token: string, value: unknown], void>("games_answer");
 
 const SHORTCUT = 1073741824; // a non-Steam game
@@ -51,12 +53,19 @@ function get<T>(f: () => T): T | undefined {
   }
 }
 
-function readLibrary(): Game[] {
+const everything = () => get<any[]>(() => [...appStore.allApps]) ?? [];
+
+function readLibrary(): { games: Game[]; hidden: number[] } {
   const games: Game[] = [];
-  for (const a of get<any[]>(() => [...appStore.allApps]) ?? []) {
+  const hidden: number[] = [];
+  for (const a of everything()) {
     const name = get<string>(() => a.display_name);
     const id = get<string>(() => String(a.gameid));
-    if (!name || !id || !KINDS.includes(a.app_type) || get(() => collectionStore.BIsHidden(a.appid))) continue;
+    if (!name || !id || !KINDS.includes(a.app_type)) continue;
+    if (get(() => collectionStore.BIsHidden(a.appid))) {
+      if (get(() => a.installed)) hidden.push(a.appid); // the only ones Rubylight has in its list
+      continue;
+    }
     const steam = a.app_type !== SHORTCUT;
     games.push({
       id,
@@ -74,7 +83,45 @@ function readLibrary(): Game[] {
     });
   }
   // always in the same order, so that the backend can tell when something changed
-  return games.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  return { games: games.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)), hidden };
+}
+
+// The part of a SteamID that says whose it is: 0 is nobody's.
+const account = (id: unknown): number => get(() => Number(BigInt.asUintN(32, BigInt(String(id))))) ?? 0;
+
+// A game's details as the Steam client has them now. What Steam's own interface has loaded can be old.
+const freshDetails = (app: number): Promise<any> =>
+  new Promise((done) => {
+    let hook: { unregister?: () => void } | undefined;
+    let over = false;
+    const end = (details?: unknown) => {
+      if (over) return;
+      over = true;
+      clearTimeout(limit);
+      setTimeout(() => get(() => hook?.unregister?.())); // it may answer before there is a hook
+      done(details);
+    };
+    const limit = setTimeout(end, 2500);
+    hook = get(() => SteamClient.Apps.RegisterForAppDetails(app, end));
+    if (!hook) end();
+  });
+
+// The games here that can't be played just now, because others in the Steam Family are playing every copy there is, and who
+// has the last one if Steam knows their name.
+async function readTaken(): Promise<Record<string, string>> {
+  const taken: Record<string, string> = {};
+  if (get(() => !App.BIsInFamilyGroup())) return taken;
+  const me = account(get(() => App.m_CurrentUser.strSteamID));
+  const here = everything().filter((a) => a.app_type !== SHORTCUT && KINDS.includes(a.app_type) && get(() => a.installed));
+  await Promise.all(
+    here.map(async (a) => {
+      const who = account((await freshDetails(a.appid))?.strLockedBySteamID);
+      if (!who || who === me) return;
+      const friend = get<any>(() => friendStore.GetFriendState(who));
+      taken[String(a.gameid)] = (get(() => friend.persona.m_bInitialized) && get<string>(() => friend.display_name)) || "";
+    })
+  );
+  return taken;
 }
 
 function Ask({ name, pin, done, closeModal }: { name: string; pin: string; done: (yes: boolean) => void; closeModal?: () => void }) {
@@ -107,8 +154,12 @@ export function startGames(): () => void {
 
   // -- the library --
   const report = () => {
-    if (enabled) quiet(sendLibrary(readLibrary()));
+    if (!enabled) return;
+    const { games, hidden } = readLibrary();
+    quiet(sendLibrary(games, hidden));
   };
+  // Who is playing what changes by the minute, so that's looked at when a TV asks.
+  const look = (token: string) => quiet(readTaken().then((taken) => answer(token, taken)));
   let soon: ReturnType<typeof setTimeout> | undefined;
   const reportSoon = (ms = 10000) => {
     if (soon) clearTimeout(soon);
@@ -168,6 +219,7 @@ export function startGames(): () => void {
     ["games_read", addEventListener("games_read", () => { enabled = true; report(); })],
     ["games_changed", addEventListener<[s: GamesState]>("games_changed", (s) => { enabled = s.enabled; })],
     ["game_about", addEventListener<[token: string, app: number]>("game_about", (t, app) => about(t, app))],
+    ["games_taken", addEventListener<[token: string]>("games_taken", look)],
     ["pair_ask", addEventListener<[token: string, name: string, pin: string]>("pair_ask", ask)],
     ["pair_over", addEventListener("pair_over", () => question?.Close?.())],
     ["pair_failed", addEventListener<[why: string]>("pair_failed", (why) => {
@@ -180,7 +232,7 @@ export function startGames(): () => void {
 
   // Steam fills its library in over the first few seconds.
   const begin = (tries = 0) => {
-    if (!readLibrary().length && tries < 60) {
+    if (!readLibrary().games.length && tries < 60) {
       later(2000, () => begin(tries + 1));
       return;
     }

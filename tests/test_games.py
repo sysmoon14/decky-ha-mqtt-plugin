@@ -111,8 +111,8 @@ class GamesTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.02)
         self.fail("it never happened")
 
-    async def fill(self, *library):
-        await self.games.set_library([dict(g) for g in library])
+    async def fill(self, *library, hidden=()):
+        await self.games.set_library([dict(g) for g in library], hidden)
 
     # -- the library --
     async def test_the_library_outlives_a_restart_and_an_empty_answer(self):
@@ -182,9 +182,48 @@ class GamesTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((gone.get("installed"), gone["art"].split("-")[0]), (None, "c"))
         self.assertEqual((await ask("GET", "/library", more=f"X-Harbour: 1\r\nIf-None-Match: {headers['etag']}\r\n"))[0], 304)
 
+    async def test_hidden_ones_are_told_apart(self):
+        """Rubylight lists them, so Harbour has to know which to leave out."""
+        await self.fill(OVER, hidden=[570, 400])
+        first = await ask("GET", "/library")
+        self.assertEqual(json.loads(first[2])["hidden"], [400, 570])
+        again = games.Games(asyncio.get_running_loop(), lambda: self.settings)
+        self.assertEqual(again.hidden, [400, 570])
+        await self.fill(OVER, hidden=[570])
+        status, headers, body = await ask("GET", "/library", more=f"X-Harbour: 1\r\nIf-None-Match: {first[1]['etag']}\r\n")
+        self.assertEqual((status, json.loads(body)["hidden"]), (200, [570]))
+
+    async def now(self, taken):
+        fakes.emitted.clear()
+        line = asyncio.create_task(ask("GET", "/now"))
+        await self.until(lambda: any(e[0] == "games_taken" for e in fakes.emitted))
+        await self.games.answer(next(e[1] for e in fakes.emitted if e[0] == "games_taken"), taken)
+        return json.loads((await line)[2])
+
+    async def test_what_is_so_just_now(self):
+        await self.fill(OVER, KART)
+        tag = (await ask("GET", "/library"))[1]["etag"].strip('"')
+        # Steam's own interface isn't there to ask yet.
+        self.games._steam = False
+        self.assertEqual(json.loads((await ask("GET", "/now"))[2]), {"library": tag, "taken": {}})
+        self.games._steam = True
+        self.assertEqual(await self.now({OVER["id"]: " Al\n ex "}), {"library": tag, "taken": {OVER["id"]: "Al ex"}})
+        fakes.emitted.clear()
+        self.assertEqual(json.loads((await ask("GET", "/now"))[2])["taken"], {OVER["id"]: "Al ex"})
+        self.assertEqual(fakes.emitted, [])  # it has only just been looked at
+        with mock.patch.object(games, "_LOOK_AGAIN", -1):
+            self.assertEqual((await self.now({}))["taken"], {})
+            await self.now({OVER["id"]: ""})
+            with mock.patch.object(games, "_LOOK_WAIT", 0.05):
+                self.assertEqual(json.loads((await ask("GET", "/now"))[2])["taken"], {})  # no answer isn't a yes
+        await self.fill(OVER)
+        now = json.loads((await ask("GET", "/now"))[2])
+        self.assertNotEqual(now["library"], tag)
+        self.assertEqual((await ask("GET", "/now", None))[0], 401)
+
     async def test_pictures_come_at_a_size_for_a_tv(self):
         await self.fill(OVER, KART, GONE)
-        for kind, size, start in (("cover", "300,450", b"\xff\xd8"), ("hero", "1920,620", b"\xff\xd8"), ("logo", "800,200", b"\x89PNG")):
+        for kind, size, start in (("cover", "300,450", b"\xff\xd8"), ("hero", "1920,1080", b"\xff\xd8"), ("logo", "800,200", b"\x89PNG")):
             status, headers, body = await ask("GET", f"/art/{KART['id']}/{kind}")
             self.assertEqual((status, body.startswith(start)), (200, True), kind)
             (self.home / "got").write_bytes(body)
