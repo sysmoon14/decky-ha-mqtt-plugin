@@ -225,6 +225,9 @@ access or Sunshine credentials.
 
 - Enabled by default; toggle it under **Sunshine / Moonlight** in the plugin panel.
 - If you changed Sunshine's `port` setting, enter the same base port in the panel.
+- [Rubylight](https://github.com/RamazanKara/Rubylight) works too: enter its base port. It keeps
+  its video socket open all the time, so the plugin reads its number of live sessions from
+  `http://127.0.0.1:<port>/serverinfo` instead. The sensor keeps the name **Sunshine Streaming**.
 - A session counts as active while a Moonlight client is connected. Closing Moonlight
   ends it even if the game keeps running on the host.
 

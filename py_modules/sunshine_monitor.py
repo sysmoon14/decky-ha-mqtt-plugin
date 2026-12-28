@@ -13,9 +13,14 @@ any user can read, regardless of which user (root, for Decky Sunshine) or
 sandbox (Flatpak shares the host network namespace) owns it. So no log access,
 special permissions or Sunshine web credentials are needed, and it works the
 same for native, Flatpak and root-run installs.
+
+Rubylight, a host for the same clients, keeps that socket open all the time. It
+gives its number of live sessions in /serverinfo, which is used when present.
 """
 
 import asyncio
+import re
+import urllib.request
 
 import decky
 
@@ -45,6 +50,29 @@ def bound_udp_ports(files=_PROC_NET_FILES) -> set:
         except OSError:
             continue  # e.g. no IPv6
     return ports
+
+
+def host_session_count(base_port: int):
+    """Live sessions as Rubylight reports them, or None if the host is not one.
+
+    Rubylight keeps its stream sockets open all the time, so the port check below
+    would always say ON. Its /serverinfo (no sign-in needed) has the real count.
+    """
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(f"http://127.0.0.1:{base_port}/serverinfo", timeout=1.5) as reply:
+            text = reply.read(65536).decode("utf-8", "replace")
+    except (OSError, ValueError):
+        return None
+    found = re.search(r"<RustHostSessionCount>(\d+)<", text)
+    return int(found.group(1)) if found else None
+
+
+def stream_active(base_port: int) -> bool:
+    if base_port + _VIDEO_PORT_OFFSET not in bound_udp_ports():
+        return False  # no host, or a Sunshine nobody watches
+    count = host_session_count(base_port)
+    return True if count is None else count > 0
 
 
 def parse_base_port(value) -> int:
@@ -77,7 +105,7 @@ class SunshineMonitor:
 
     def check_now(self) -> bool:
         """Read the state once, without reporting it through on_change."""
-        self._active = self.video_port in bound_udp_ports()
+        self._active = stream_active(self._base_port)
         return self._active
 
     def start(self):
@@ -114,8 +142,9 @@ class SunshineMonitor:
         try:
             while True:
                 try:
-                    ports = await self._loop.run_in_executor(None, bound_udp_ports)
-                    await self._set_active(self.video_port in ports)
+                    await self._set_active(
+                        await self._loop.run_in_executor(None, stream_active, self._base_port)
+                    )
                 except asyncio.CancelledError:
                     raise
                 except Exception:
