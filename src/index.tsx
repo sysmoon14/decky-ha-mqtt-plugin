@@ -32,6 +32,15 @@ interface Settings {
   ha_discovery_prefix: string;
   device_name: string;
   volume_buttons_enabled: boolean;
+  sunshine_enabled: boolean;
+  sunshine_port: number;
+}
+
+interface StreamingState {
+  steam_link: boolean;
+  sunshine: boolean;
+  sunshine_enabled?: boolean;
+  sunshine_video_port?: number;
 }
 
 interface ConnectionStatus {
@@ -88,6 +97,19 @@ const reportRunningApp = callable<[appid: number | null, name: string | null], v
 );
 const checkUpdate = callable<[], UpdateInfo>("check_update");
 const reportStreaming = callable<[active: boolean], void>("set_streaming");
+const getStreamingState = callable<[], StreamingState>("get_streaming_state");
+const sunshineConfigure = callable<[enabled: boolean, port: number], StreamingState>(
+  "sunshine_configure"
+);
+const powerAck = callable<[action: string, ok: boolean, error: string], void>("power_ack");
+
+// Steam's own power calls, the same ones its power menu uses. Unlike
+// `systemctl suspend` from the plugin backend, these need no polkit rule.
+const STEAM_POWER_CALLS: Record<string, string> = {
+  suspend: "SuspendPC",
+  shutdown: "ShutdownPC",
+  reboot: "RestartPC",
+};
 
 function Content() {
   const [settings, setSettings] = useState<Settings | null>(null);
@@ -102,7 +124,10 @@ function Content() {
   const [saving, setSaving] = useState(false);
   const [runningAppName, setRunningAppName] = useState<string>("");
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
-  const [streaming, setStreaming] = useState<boolean>(false);
+  const [streaming, setStreaming] = useState<StreamingState>({
+    steam_link: false,
+    sunshine: false,
+  });
 
   useEffect(() => {
     getSettings().then(setSettings);
@@ -132,10 +157,11 @@ function Content() {
     const guideListener = addEventListener<[kind: string]>("guide_button", (kind) => {
       setLastGuideButton(kind);
     });
-    const streamingListener = addEventListener<[active: boolean]>(
+    getStreamingState().then(setStreaming).catch(() => {});
+    const streamingListener = addEventListener<[state: StreamingState]>(
       "streaming_changed",
-      (active) => {
-        setStreaming(active);
+      (state) => {
+        setStreaming((prev) => ({ ...prev, ...state }));
       }
     );
 
@@ -144,6 +170,7 @@ function Content() {
 
     const poll = setInterval(() => {
       getConnectionStatus().then(setStatus);
+      getStreamingState().then(setStreaming).catch(() => {});
       setRunningAppName((Router.MainRunningApp as any)?.display_name ?? "");
     }, 10000);
 
@@ -187,6 +214,16 @@ function Content() {
           ? "+/- buttons enabled."
           : "Normal slider restored."
         : "Failed, see status.",
+    });
+  };
+
+  const applySunshine = async (enabled: boolean, port: number) => {
+    updateSetting("sunshine_enabled", enabled);
+    const state = await sunshineConfigure(enabled, port);
+    setStreaming(state);
+    toaster.toast({
+      title: "Sunshine",
+      body: enabled ? "Sunshine detection enabled." : "Sunshine detection disabled.",
     });
   };
 
@@ -327,12 +364,50 @@ function Content() {
           <Field label="Running app">{runningAppName || "—"}</Field>
         </PanelSectionRow>
         <PanelSectionRow>
-          <Field label="Steam Link streaming">{streaming ? "Yes" : "No"}</Field>
+          <Field label="Steam Link streaming">{streaming.steam_link ? "Yes" : "No"}</Field>
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <Field label="Sunshine streaming">
+            {settings.sunshine_enabled ? (streaming.sunshine ? "Yes" : "No") : "Off"}
+          </Field>
         </PanelSectionRow>
         {lastGuideButton && (
           <PanelSectionRow>
             <Field label="Last Guide press">{lastGuideButton}</Field>
           </PanelSectionRow>
+        )}
+      </PanelSection>
+
+      <PanelSection title="Sunshine / Moonlight">
+        <PanelSectionRow>
+          <ToggleField
+            label="Detect Sunshine streams"
+            description="Reports a Moonlight session via the Streaming sensor. Works with native, Flatpak and Decky Sunshine installs, no setup needed"
+            checked={settings.sunshine_enabled}
+            onChange={(value) => applySunshine(value, settings.sunshine_port)}
+          />
+        </PanelSectionRow>
+        {settings.sunshine_enabled && (
+          <>
+            <PanelSectionRow>
+              <TextField
+                label="Sunshine port"
+                description="Only change this if you changed Sunshine's port setting (default 47989)"
+                value={String(settings.sunshine_port)}
+                onChange={(e) =>
+                  updateSetting("sunshine_port", Number(e.target.value) || 47989)
+                }
+              />
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <ButtonItem
+                layout="below"
+                onClick={() => applySunshine(true, settings.sunshine_port)}
+              >
+                Apply port
+              </ButtonItem>
+            </PanelSectionRow>
+          </>
         )}
       </PanelSection>
 
@@ -447,6 +522,33 @@ export default definePlugin(() => {
     console.error("mqtt-status: failed to register DevicesChanges hook", e);
   }
 
+  // Power commands from Home Assistant: the backend asks us first and falls
+  // back to systemctl if we don't answer or Steam's call isn't available.
+  const powerListener = addEventListener<[action: string]>("power_command", (action) => {
+    const fn = (SteamClient as any)?.System?.[STEAM_POWER_CALLS[action]];
+    if (typeof fn !== "function") {
+      powerAck(action, false, "SteamClient.System call not available").catch(() => {});
+      return;
+    }
+    // Acknowledge before calling: on success the machine may be asleep before
+    // a reply would get through.
+    powerAck(action, true, "")
+      .catch(() => {})
+      .finally(() => {
+        try {
+          fn.call((SteamClient as any).System);
+        } catch (e) {
+          console.error("mqtt-status: Steam power call failed", e);
+        }
+      });
+  });
+  const powerFailedListener = addEventListener<[action: string, reason: string]>(
+    "power_failed",
+    (action, reason) => {
+      toaster.toast({ title: "MQTT Status", body: `${action} from Home Assistant failed: ${reason}` });
+    }
+  );
+
   // One-time toast per Steam session if a plugin update is available.
   const updateToastTimer = setTimeout(() => {
     checkUpdate()
@@ -470,6 +572,8 @@ export default definePlugin(() => {
       clearTimeout(updateToastTimer);
       lifetimeHook?.unregister?.();
       devicesHook?.unregister?.();
+      removeEventListener("power_command", powerListener);
+      removeEventListener("power_failed", powerFailedListener);
     },
   };
 });

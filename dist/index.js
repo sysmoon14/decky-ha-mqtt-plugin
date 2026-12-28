@@ -96,6 +96,16 @@ const wireplumberRestart = callable("wireplumber_restart");
 const reportRunningApp = callable("set_running_app");
 const checkUpdate = callable("check_update");
 const reportStreaming = callable("set_streaming");
+const getStreamingState = callable("get_streaming_state");
+const sunshineConfigure = callable("sunshine_configure");
+const powerAck = callable("power_ack");
+// Steam's own power calls, the same ones its power menu uses. Unlike
+// `systemctl suspend` from the plugin backend, these need no polkit rule.
+const STEAM_POWER_CALLS = {
+    suspend: "SuspendPC",
+    shutdown: "ShutdownPC",
+    reboot: "RestartPC",
+};
 function Content() {
     const [settings, setSettings] = SP_REACT.useState(null);
     const [status, setStatus] = SP_REACT.useState({ connected: false, error: null });
@@ -109,7 +119,10 @@ function Content() {
     const [saving, setSaving] = SP_REACT.useState(false);
     const [runningAppName, setRunningAppName] = SP_REACT.useState("");
     const [update, setUpdate] = SP_REACT.useState(null);
-    const [streaming, setStreaming] = SP_REACT.useState(false);
+    const [streaming, setStreaming] = SP_REACT.useState({
+        steam_link: false,
+        sunshine: false,
+    });
     SP_REACT.useEffect(() => {
         getSettings().then(setSettings);
         getConnectionStatus().then(setStatus);
@@ -134,13 +147,15 @@ function Content() {
         const guideListener = addEventListener("guide_button", (kind) => {
             setLastGuideButton(kind);
         });
-        const streamingListener = addEventListener("streaming_changed", (active) => {
-            setStreaming(active);
+        getStreamingState().then(setStreaming).catch(() => { });
+        const streamingListener = addEventListener("streaming_changed", (state) => {
+            setStreaming((prev) => ({ ...prev, ...state }));
         });
         setRunningAppName(DFL.Router.MainRunningApp?.display_name ?? "");
         checkUpdate().then(setUpdate).catch(() => { });
         const poll = setInterval(() => {
             getConnectionStatus().then(setStatus);
+            getStreamingState().then(setStreaming).catch(() => { });
             setRunningAppName(DFL.Router.MainRunningApp?.display_name ?? "");
         }, 10000);
         return () => {
@@ -184,6 +199,15 @@ function Content() {
                 : "Failed, see status.",
         });
     };
+    const applySunshine = async (enabled, port) => {
+        updateSetting("sunshine_enabled", enabled);
+        const state = await sunshineConfigure(enabled, port);
+        setStreaming(state);
+        toaster.toast({
+            title: "Sunshine",
+            body: enabled ? "Sunshine detection enabled." : "Sunshine detection disabled.",
+        });
+    };
     const handleWireplumberRestart = async () => {
         const result = await wireplumberRestart();
         setButtonsMsg(result.output);
@@ -191,7 +215,7 @@ function Content() {
     if (!settings) {
         return (SP_JSX.jsx(DFL.PanelSection, { children: SP_JSX.jsx(DFL.PanelSectionRow, { children: "Loading settings\u2026" }) }));
     }
-    return (SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsxs(DFL.PanelSection, { title: "Connection", children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Status", children: status.connected ? "Connected" : status.error ? `Error: ${status.error}` : "Disconnected" }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.TextField, { label: "Broker host", description: "IP or hostname of your MQTT broker (e.g. your Home Assistant server)", value: settings.mqtt_host, onChange: (e) => updateSetting("mqtt_host", e.target.value) }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.TextField, { label: "Port", value: String(settings.mqtt_port), onChange: (e) => updateSetting("mqtt_port", Number(e.target.value) || 1883) }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.TextField, { label: "Username", value: settings.mqtt_username, onChange: (e) => updateSetting("mqtt_username", e.target.value) }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.TextField, { label: "Password", description: "Stored in plain text in the plugin settings on this device", value: settings.mqtt_password, onChange: (e) => updateSetting("mqtt_password", e.target.value) }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: "Use TLS", checked: settings.mqtt_use_tls, onChange: (value) => updateSetting("mqtt_use_tls", value) }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ButtonItem, { layout: "below", onClick: handleSave, disabled: saving, children: saving ? "Saving…" : "Save & Connect" }) })] }), SP_JSX.jsxs(DFL.PanelSection, { title: "Publishing", children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.TextField, { label: "Base topic", description: "All topics start with this prefix \u2014 remember it for automations", value: settings.mqtt_base_topic, onChange: (e) => updateSetting("mqtt_base_topic", e.target.value) }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.TextField, { label: "Device name (Home Assistant)", value: settings.device_name, onChange: (e) => updateSetting("device_name", e.target.value) }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.SliderField, { label: "Interval (seconds)", value: settings.publish_interval, min: 5, max: 120, step: 5, showValue: true, onChange: (value) => updateSetting("publish_interval", value) }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: "Home Assistant discovery", description: "Automatically creates sensors and buttons in Home Assistant", checked: settings.ha_discovery, onChange: (value) => updateSetting("ha_discovery", value) }) })] }), SP_JSX.jsxs(DFL.PanelSection, { title: "Live Status", children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Volume", children: volume === null ? "n/a" : `${volume}%${muted ? " (muted)" : ""}` }) }), stats && (SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "CPU", children: `${stats.cpu_percent}%` }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "RAM", children: `${stats.mem_percent}%` }) }), stats.gpu_busy_percent !== null && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "GPU", children: `${stats.gpu_busy_percent}%` }) })), stats.battery_percent !== null && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Battery", children: `${stats.battery_percent}%${stats.battery_charging ? " (charging)" : ""}` }) })), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Docked", children: stats.docked ? "Yes" : "No" }) })] })), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Running app", children: runningAppName || "—" }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Steam Link streaming", children: streaming ? "Yes" : "No" }) }), lastGuideButton && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Last Guide press", children: lastGuideButton }) }))] }), SP_JSX.jsxs(DFL.PanelSection, { title: "Volume Buttons (+/-)", children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: "+/- buttons & MQTT events", description: "Replaces the Game Mode volume slider with +/- buttons and publishes every press via MQTT (even at max volume or while muted)", checked: buttonsEnabled, onChange: handleButtonsToggle }) }), buttonsEnabled && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Last press", children: lastButton || "—" }) })), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ButtonItem, { layout: "below", onClick: handleWireplumberRestart, children: "Restart audio service" }) }), buttonsMsg && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Status", children: buttonsMsg }) }))] }), SP_JSX.jsxs(DFL.PanelSection, { title: "Plugin", children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Version", children: update
+    return (SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsxs(DFL.PanelSection, { title: "Connection", children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Status", children: status.connected ? "Connected" : status.error ? `Error: ${status.error}` : "Disconnected" }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.TextField, { label: "Broker host", description: "IP or hostname of your MQTT broker (e.g. your Home Assistant server)", value: settings.mqtt_host, onChange: (e) => updateSetting("mqtt_host", e.target.value) }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.TextField, { label: "Port", value: String(settings.mqtt_port), onChange: (e) => updateSetting("mqtt_port", Number(e.target.value) || 1883) }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.TextField, { label: "Username", value: settings.mqtt_username, onChange: (e) => updateSetting("mqtt_username", e.target.value) }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.TextField, { label: "Password", description: "Stored in plain text in the plugin settings on this device", value: settings.mqtt_password, onChange: (e) => updateSetting("mqtt_password", e.target.value) }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: "Use TLS", checked: settings.mqtt_use_tls, onChange: (value) => updateSetting("mqtt_use_tls", value) }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ButtonItem, { layout: "below", onClick: handleSave, disabled: saving, children: saving ? "Saving…" : "Save & Connect" }) })] }), SP_JSX.jsxs(DFL.PanelSection, { title: "Publishing", children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.TextField, { label: "Base topic", description: "All topics start with this prefix \u2014 remember it for automations", value: settings.mqtt_base_topic, onChange: (e) => updateSetting("mqtt_base_topic", e.target.value) }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.TextField, { label: "Device name (Home Assistant)", value: settings.device_name, onChange: (e) => updateSetting("device_name", e.target.value) }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.SliderField, { label: "Interval (seconds)", value: settings.publish_interval, min: 5, max: 120, step: 5, showValue: true, onChange: (value) => updateSetting("publish_interval", value) }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: "Home Assistant discovery", description: "Automatically creates sensors and buttons in Home Assistant", checked: settings.ha_discovery, onChange: (value) => updateSetting("ha_discovery", value) }) })] }), SP_JSX.jsxs(DFL.PanelSection, { title: "Live Status", children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Volume", children: volume === null ? "n/a" : `${volume}%${muted ? " (muted)" : ""}` }) }), stats && (SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "CPU", children: `${stats.cpu_percent}%` }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "RAM", children: `${stats.mem_percent}%` }) }), stats.gpu_busy_percent !== null && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "GPU", children: `${stats.gpu_busy_percent}%` }) })), stats.battery_percent !== null && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Battery", children: `${stats.battery_percent}%${stats.battery_charging ? " (charging)" : ""}` }) })), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Docked", children: stats.docked ? "Yes" : "No" }) })] })), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Running app", children: runningAppName || "—" }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Steam Link streaming", children: streaming.steam_link ? "Yes" : "No" }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Sunshine streaming", children: settings.sunshine_enabled ? (streaming.sunshine ? "Yes" : "No") : "Off" }) }), lastGuideButton && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Last Guide press", children: lastGuideButton }) }))] }), SP_JSX.jsxs(DFL.PanelSection, { title: "Sunshine / Moonlight", children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: "Detect Sunshine streams", description: "Reports a Moonlight session via the Streaming sensor. Works with native, Flatpak and Decky Sunshine installs, no setup needed", checked: settings.sunshine_enabled, onChange: (value) => applySunshine(value, settings.sunshine_port) }) }), settings.sunshine_enabled && (SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.TextField, { label: "Sunshine port", description: "Only change this if you changed Sunshine's port setting (default 47989)", value: String(settings.sunshine_port), onChange: (e) => updateSetting("sunshine_port", Number(e.target.value) || 47989) }) }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ButtonItem, { layout: "below", onClick: () => applySunshine(true, settings.sunshine_port), children: "Apply port" }) })] }))] }), SP_JSX.jsxs(DFL.PanelSection, { title: "Volume Buttons (+/-)", children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: "+/- buttons & MQTT events", description: "Replaces the Game Mode volume slider with +/- buttons and publishes every press via MQTT (even at max volume or while muted)", checked: buttonsEnabled, onChange: handleButtonsToggle }) }), buttonsEnabled && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Last press", children: lastButton || "—" }) })), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ButtonItem, { layout: "below", onClick: handleWireplumberRestart, children: "Restart audio service" }) }), buttonsMsg && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Status", children: buttonsMsg }) }))] }), SP_JSX.jsxs(DFL.PanelSection, { title: "Plugin", children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Version", children: update
                                 ? update.update_available
                                     ? `${update.current} → ${update.latest} available`
                                     : `${update.current} (up to date)`
@@ -252,6 +276,30 @@ var index = definePlugin(() => {
     catch (e) {
         console.error("mqtt-status: failed to register DevicesChanges hook", e);
     }
+    // Power commands from Home Assistant: the backend asks us first and falls
+    // back to systemctl if we don't answer or Steam's call isn't available.
+    const powerListener = addEventListener("power_command", (action) => {
+        const fn = SteamClient?.System?.[STEAM_POWER_CALLS[action]];
+        if (typeof fn !== "function") {
+            powerAck(action, false, "SteamClient.System call not available").catch(() => { });
+            return;
+        }
+        // Acknowledge before calling: on success the machine may be asleep before
+        // a reply would get through.
+        powerAck(action, true, "")
+            .catch(() => { })
+            .finally(() => {
+            try {
+                fn.call(SteamClient.System);
+            }
+            catch (e) {
+                console.error("mqtt-status: Steam power call failed", e);
+            }
+        });
+    });
+    const powerFailedListener = addEventListener("power_failed", (action, reason) => {
+        toaster.toast({ title: "MQTT Status", body: `${action} from Home Assistant failed: ${reason}` });
+    });
     // One-time toast per Steam session if a plugin update is available.
     const updateToastTimer = setTimeout(() => {
         checkUpdate()
@@ -274,6 +322,8 @@ var index = definePlugin(() => {
             clearTimeout(updateToastTimer);
             lifetimeHook?.unregister?.();
             devicesHook?.unregister?.();
+            removeEventListener("power_command", powerListener);
+            removeEventListener("power_failed", powerFailedListener);
         },
     };
 });

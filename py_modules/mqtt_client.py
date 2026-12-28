@@ -25,6 +25,7 @@ class MqttManager:
         self._connected = False
         self._last_error = None
         self.has_battery = True
+        self._last_streaming = None
 
     # -- topic helpers --------------------------------------------------
     @property
@@ -106,6 +107,8 @@ class MqttManager:
         client.subscribe(self.topic("power/set"), qos=1)
         if self._settings.get("ha_discovery"):
             self._publish_discovery()
+        if self._last_streaming is not None:
+            self.publish_streaming(self._last_streaming)
 
     def _on_disconnect(self, client, userdata, rc):
         self._connected = False
@@ -129,6 +132,12 @@ class MqttManager:
             info.wait_for_publish(timeout=3)
         except Exception:
             pass
+    def publish_online_now(self):
+        """Mark as online again, e.g. after a power command didn't take effect."""
+        if not self._connected:
+            return
+        self._client.publish(self.topic("availability"), ONLINE, qos=1, retain=True)
+
     def publish_stats(self, stats: dict):
         if not self._connected:
             return
@@ -156,16 +165,39 @@ class MqttManager:
             self.topic("guide_button"), json.dumps({"event_type": kind}), qos=0, retain=False
         )
 
-    def publish_streaming(self, active: bool):
+    def publish_streaming(self, sources: dict):
+        """sources: {"steam_link": bool, "sunshine": bool}.
+
+        `<base>/streaming` stays the combined "anything streaming" flag so the
+        TV sync blueprint keeps working unchanged; per-source state goes to
+        `<base>/streaming/attributes` (JSON) and `<base>/streaming/sunshine`.
+        """
+        self._last_streaming = dict(sources)
         if not self._connected:
             return
+        steam = bool(sources.get("steam_link"))
+        sunshine = bool(sources.get("sunshine"))
+        active = steam or sunshine
+        source = "sunshine" if sunshine else "steam_link" if steam else "none"
         self._client.publish(self.topic("streaming"), "ON" if active else "OFF", qos=0, retain=True)
+        self._client.publish(
+            self.topic("streaming/attributes"),
+            json.dumps({"source": source, "steam_link": steam, "sunshine": sunshine}),
+            qos=0,
+            retain=True,
+        )
+        self._client.publish(
+            self.topic("streaming/sunshine"), "ON" if sunshine else "OFF", qos=0, retain=True
+        )
 
-    def publish_app(self, appid, name: str):
+    def publish_app(self, appid, name: str, art: bytes = None):
         # appid None / name "" means nothing is running.
         if not self._connected:
             return
-        payload = json.dumps({"appid": appid, "name": name or ""})
+        # The cover art goes first, so it's in place by the time Home
+        # Assistant sees the app change. An empty retained payload clears it.
+        self._client.publish(self.topic("app/art"), art or b"", qos=0, retain=True)
+        payload = json.dumps({"appid": appid, "name": name or "", "art": bool(art)})
         self._client.publish(self.topic("app"), payload, qos=0, retain=True)
 
     def publish_update(self, installed: str, latest: str, url: str = None):
@@ -385,10 +417,18 @@ class MqttManager:
             "state_topic": stats_topic,
             "value_template": "{{ 'ON' if value_json.docked else 'OFF' }}",
         })
+        # unique_id/object_id unchanged, so existing entity_ids and blueprint
+        # selections keep working; it now covers Steam Link *or* Sunshine.
         self._publish_entity("binary_sensor", "streaming", {
-            "name": "Steam Link Streaming",
+            "name": "Streaming",
             "icon": "mdi:remote-tv",
             "state_topic": self.topic("streaming"),
+            "json_attributes_topic": self.topic("streaming/attributes"),
+        })
+        self._publish_entity("binary_sensor", "sunshine_streaming", {
+            "name": "Sunshine Streaming",
+            "icon": "mdi:weather-sunny",
+            "state_topic": self.topic("streaming/sunshine"),
         })
         self._publish_entity("sensor", "current_app", {
             "name": "Current App",
@@ -396,6 +436,16 @@ class MqttManager:
             "state_topic": self.topic("app"),
             "value_template": "{{ value_json.name if value_json.name else 'idle' }}",
             "json_attributes_topic": self.topic("app"),
+        })
+        # The running game's cover art, as Steam's library shows it (custom
+        # grid art first). Its type isn't known up front (Steam's cache is
+        # JPEG, custom grids are often PNG); browsers and Pillow go by the
+        # bytes, not the declared type.
+        self._publish_entity("image", "current_app_art", {
+            "name": "Current App Art",
+            "icon": "mdi:image-frame",
+            "image_topic": self.topic("app/art"),
+            "content_type": "image/jpeg",
         })
         self._publish_entity("update", "plugin", {
             "name": "Plugin Update",

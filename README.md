@@ -26,8 +26,14 @@ between devices, all over MQTT.
   not the internal panel) is currently connected.
 - **Current app sensor**: shows which game/app is running right now (including non-Steam
   shortcuts), for automations like "dim the lights when a game starts".
-- **Steam Link / Remote Play streaming sensor**: reflects whether the device is currently
-  streaming to a Steam Link client, so the [TV sync blueprint](#full-tvavr-sync-quasi-hdmi-cec)
+- **Current app art**: an image entity with the running game's cover art, the same art
+  your Steam library shows: custom grid art (e.g. from SteamGridDB) first, otherwise
+  Steam's own. Read from Steam's files on the device, so it works for non-Steam shortcuts
+  too and needs no API key. The current app sensor's `art` attribute says whether any
+  was found. Handy as a media player's picture or on a dashboard.
+- **Streaming sensor (Steam Link / Remote Play and Sunshine/Moonlight)**: reflects whether
+  the device is currently streaming to a Steam Link client or to a Moonlight client via
+  [Sunshine](#sunshine--moonlight-streaming), so the [TV sync blueprint](#full-tvavr-sync-quasi-hdmi-cec)
   can turn the TV off while you play elsewhere and back on when you're done.
 - **Update notifications**: the plugin checks GitHub for new releases — you get a toast in
   Game Mode, an update notice in the plugin panel, and an update entity in Home Assistant.
@@ -117,8 +123,12 @@ something different. This needs Wake-on-LAN set up — see the next section.
 The [quick-install script](#installation) sets both of these up automatically. This section
 is for a manual install, or if you only want to redo one part.
 
-**Suspend/shutdown/reboot** need a one-time polkit rule, because the plugin backend runs
-outside a user session. Create `/etc/polkit-1/rules.d/49-decky-mqtt-power.rules` (as root):
+**Suspend/shutdown/reboot** go through Steam's own power calls (the ones its power menu
+uses) via the plugin's frontend, so they normally need no setup. If that isn't available
+(e.g. the Steam UI isn't running), the plugin falls back to `systemctl`, which needs a
+one-time polkit rule, because the plugin backend runs outside a user session. Either way,
+if the machine is still awake shortly afterwards, the plugin marks it online again and
+logs why, instead of leaving Home Assistant thinking it's asleep. Create `/etc/polkit-1/rules.d/49-decky-mqtt-power.rules` (as root):
 
 ```js
 polkit.addRule(function(action, subject) {
@@ -180,7 +190,9 @@ With the default base topic `decky/steamdeck` (configurable):
 | `<base>/volume/button`           | `{"event_type": "volume_up"}`    | Event per +/- press (also `volume_down`, `mute_toggle`), debounced in the plugin |
 | `<base>/guide_button`            | `{"event_type": "press"}`        | Event per controller Steam/guide button press |
 | `<base>/app`                     | `{"appid": 123, "name": "…"}`    | Retained; currently running game/app (empty name = idle) |
-| `<base>/streaming`               | `ON` / `OFF`                     | Retained; Steam Link / Remote Play session active (see note below) |
+| `<base>/streaming`               | `ON` / `OFF`                     | Retained; Steam Link / Remote Play **or** Sunshine session active (see note below) |
+| `<base>/streaming/attributes`    | JSON                             | Retained; `source` (`sunshine` / `steam_link` / `none`) plus per-source booleans |
+| `<base>/streaming/sunshine`      | `ON` / `OFF`                     | Retained; Sunshine/Moonlight session active only                                  |
 | `<base>/update`                  | JSON                             | Retained; installed/latest plugin version for the HA update entity |
 | `<base>/power/set` (subscribe)   | `suspend` / `shutdown` / `reboot`| Executes the action; `wake` is ignored by the plugin (handled by HA, see above) |
 
@@ -190,6 +202,25 @@ With the default base topic `decky/steamdeck` (configurable):
 > SteamClient API (`SteamClient.RemotePlay.RegisterForDevicesChanges`, watching for a paired
 > device's status becoming `"Streaming"`) since Valve doesn't publish an official one — it
 > may stop working correctly after a Steam client update.
+
+## Sunshine / Moonlight streaming
+
+If you stream from the device with [Sunshine](https://github.com/LizardByte/Sunshine) to a
+Moonlight client, the combined **Streaming** sensor turns on for either Steam Link or
+Sunshine, so the TV sync blueprint needs no changes; a separate **Sunshine Streaming**
+sensor and the `source` attribute let you tell them apart.
+
+**How it's detected:** Sunshine opens its UDP video socket (base port + 9, so 47998 by
+default) only while a streaming session is live, and closes it as soon as the client
+disconnects or times out. The plugin checks `/proc/net/udp(6)` for that port every 2 s.
+Those files are readable by every user, so this works the same for native, Flatpak and
+root-run installs (such as the **Decky Sunshine** plugin) with no extra permissions, log
+access or Sunshine credentials.
+
+- Enabled by default; toggle it under **Sunshine / Moonlight** in the plugin panel.
+- If you changed Sunshine's `port` setting, enter the same base port in the panel.
+- A session counts as active while a Moonlight client is connected. Closing Moonlight
+  ends it even if the game keeps running on the host.
 
 ## Building from source
 
@@ -224,7 +255,8 @@ Then zip the folder (`plugin.json`, `package.json`, `main.py`, `dist/`, `py_modu
   binary) exports `LD_LIBRARY_PATH` to its bundled libs; strip it for subprocesses
   (also handled in `proc_env.py`).
 - **Suspend/shutdown buttons do nothing, log says "Interactive authentication
-  required"** — install the polkit rule above.
+  required"** — Steam's power call wasn't available, and the systemctl fallback needs
+  the polkit rule above.
 - **+/- buttons don't show up after enabling** — Steam only reads the external-volume
   capability at session start: restart Steam or reboot once. Also check the plugin's
   status line — it should say `Config written (card: alsa_card.pci-...)`. "No HDMI audio

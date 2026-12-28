@@ -4,6 +4,7 @@ import time
 
 import decky
 
+import app_art
 import audio_volume
 import external_volume
 import plugin_settings
@@ -14,12 +15,21 @@ from external_volume import ExternalVolumeServer
 from guide_button import GuideButtonMonitor
 from mqtt_client import MqttManager
 from proc_env import user_env
+from sunshine_monitor import SunshineMonitor, parse_base_port
 
 _POWER_COMMANDS = {
     "suspend": ["systemctl", "suspend"],
     "shutdown": ["systemctl", "poweroff"],
     "reboot": ["systemctl", "reboot"],
 }
+
+# How long to wait for the frontend to confirm it handed a power action to
+# Steam before falling back to systemctl.
+_POWER_FRONTEND_ACK_SECONDS = 3
+# If the machine is still demonstrably awake this long after a power action,
+# it didn't happen: mark the device online again instead of leaving Home
+# Assistant believing it's asleep/off.
+_POWER_VERIFY_SECONDS = {"suspend": 30, "shutdown": 90, "reboot": 90}
 
 # Minimum gap between two identical volume-button events (up/down/mute each
 # tracked separately) before we forward another one. Steam's varlink calls
@@ -69,6 +79,16 @@ class Plugin:
         self.volume_monitor.start()
         self.guide_button.start()
 
+        # Streaming state per source; <base>/streaming is ON if any is active.
+        self._streaming = {"steam_link": False, "sunshine": False}
+        self.sunshine = SunshineMonitor(
+            self.loop,
+            lambda active: self._set_stream_source("sunshine", active),
+            self.settings.get("sunshine_port", 47989),
+        )
+        if self.settings.get("sunshine_enabled", True):
+            self.sunshine.start()
+
         self._running_app = {"appid": None, "name": ""}
         self._update_cache = None
 
@@ -88,6 +108,8 @@ class Plugin:
             self.volume_monitor.stop()
         if hasattr(self, "guide_button"):
             self.guide_button.stop()
+        if hasattr(self, "sunshine"):
+            self.sunshine.stop()
         if hasattr(self, "ext_volume"):
             await self.ext_volume.stop()
         if hasattr(self, "mqtt"):
@@ -174,26 +196,80 @@ class Plugin:
         await decky.emit("guide_button", kind)
 
     async def _handle_power_command(self, action: str):
-        cmd = _POWER_COMMANDS.get(action)
-        if cmd is None:
+        if action not in _POWER_COMMANDS:
             return
         decky.logger.info(f"Power command via MQTT: {action}")
         # Flag offline right away so the HA power sensor flips without LWT delay.
         await self.loop.run_in_executor(None, self.mqtt.publish_offline_now)
 
+        started_wall = time.time()
+        dispatched = await self._power_via_steam(action)
+        if not dispatched:
+            dispatched = await self._power_via_systemctl(action)
+
+        if not dispatched:
+            await self._power_failed(action, "could not be started (see log above)")
+            return
+
+        # Verify it actually happened. asyncio timers use CLOCK_MONOTONIC, which
+        # stops during suspend, so after a real suspend + resume the wall clock
+        # will have jumped far past the wait; after shutdown/reboot we never get
+        # here at all.
+        wait = _POWER_VERIFY_SECONDS[action]
+        await asyncio.sleep(wait)
+        if time.time() - started_wall < wait + 20:
+            await self._power_failed(action, f"machine still awake after {wait}s")
+
+    async def _power_via_steam(self, action: str) -> bool:
+        """Ask the frontend to use Steam's own power calls
+        (SteamClient.System.SuspendPC/ShutdownPC/RestartPC). These are what
+        Steam's power menu uses and need no polkit rule."""
+        self._power_ack = asyncio.Event()
+        self._power_ack_ok = False
+        await decky.emit("power_command", action)
+        try:
+            await asyncio.wait_for(self._power_ack.wait(), _POWER_FRONTEND_ACK_SECONDS)
+        except asyncio.TimeoutError:
+            decky.logger.warning(f"No frontend response for {action}, falling back to systemctl")
+            return False
+        if not self._power_ack_ok:
+            decky.logger.warning(f"Steam rejected {action}, falling back to systemctl")
+        return self._power_ack_ok
+
+    async def power_ack(self, action: str, ok: bool, error: str = ""):
+        """Called by the frontend after it tried a Steam power call."""
+        if ok:
+            decky.logger.info(f"Power command {action} handed to Steam")
+        else:
+            decky.logger.error(f"Steam power call for {action} failed: {error}")
+        if getattr(self, "_power_ack", None) is not None:
+            self._power_ack_ok = bool(ok)
+            self._power_ack.set()
+
+    async def _power_via_systemctl(self, action: str) -> bool:
         def run():
             return subprocess.run(
-                cmd, capture_output=True, text=True, timeout=15, env=user_env()
+                _POWER_COMMANDS[action], capture_output=True, text=True, timeout=15, env=user_env()
             )
 
         try:
             result = await self.loop.run_in_executor(None, run)
-            if result.returncode != 0:
-                decky.logger.error(
-                    f"Power command {action} failed: {result.stderr or result.stdout}"
-                )
         except Exception:
             decky.logger.exception(f"Power command {action} failed")
+            return False
+        if result.returncode != 0:
+            output = (result.stderr or result.stdout or "").strip()
+            hint = ""
+            if "authentication" in output.lower():
+                hint = " (polkit rule missing, see README: Power buttons & Wake-on-LAN)"
+            decky.logger.error(f"Power command {action} failed: {output}{hint}")
+            return False
+        return True
+
+    async def _power_failed(self, action: str, reason: str):
+        decky.logger.error(f"Power command {action} didn't take effect: {reason}; marking online again")
+        await self.loop.run_in_executor(None, self.mqtt.publish_online_now)
+        await decky.emit("power_failed", action, reason)
 
     # -- MQTT / general settings, callable from the frontend ----------------
     async def get_settings(self) -> dict:
@@ -203,7 +279,15 @@ class Plugin:
         plugin_settings.save(settings)
         self.settings = plugin_settings.load()
         self.mqtt.connect(self.settings)
+        self._apply_sunshine_settings()
         return self.settings
+
+    def _apply_sunshine_settings(self):
+        self.sunshine.set_base_port(self.settings.get("sunshine_port", 47989))
+        if self.settings.get("sunshine_enabled", True):
+            self.sunshine.start()
+        else:
+            self.sunshine.stop()  # its shutdown path reports Sunshine as OFF
 
     async def get_connection_status(self) -> dict:
         return {
@@ -221,13 +305,43 @@ class Plugin:
     async def set_running_app(self, appid=None, name=None):
         """Called by the frontend on app start/stop (SteamClient lifetime events)."""
         self._running_app = {"appid": appid, "name": name or ""}
-        self.mqtt.publish_app(appid, name or "")
+        art = None
+        if appid is not None:
+            try:
+                path = await self.loop.run_in_executor(
+                    None, app_art.find_art, appid, decky.DECKY_USER_HOME
+                )
+                art = await self.loop.run_in_executor(None, app_art.read_art, path)
+                decky.logger.info(f"Cover art for {appid}: {path or 'none found'}")
+            except Exception:
+                decky.logger.exception(f"Failed to read cover art for {appid}")
+            if self._running_app.get("appid") != appid:
+                return  # another app started or this one stopped meanwhile
+        self.mqtt.publish_app(appid, name or "", art)
 
     async def set_streaming(self, active: bool):
         """Called by the frontend when a Steam Link / Remote Play device's status
         changes to/from "Streaming" (SteamClient.RemotePlay.RegisterForDevicesChanges)."""
-        self.mqtt.publish_streaming(active)
-        await decky.emit("streaming_changed", active)
+        await self._set_stream_source("steam_link", active)
+
+    async def _set_stream_source(self, source: str, active: bool):
+        self._streaming[source] = bool(active)
+        self.mqtt.publish_streaming(self._streaming)
+        await decky.emit("streaming_changed", dict(self._streaming))
+
+    async def sunshine_configure(self, enabled: bool, port=47989) -> dict:
+        """Save + apply Sunshine settings without reconnecting MQTT."""
+        plugin_settings.save({"sunshine_enabled": bool(enabled), "sunshine_port": parse_base_port(port)})
+        self.settings = plugin_settings.load()
+        self._apply_sunshine_settings()
+        return await self.get_streaming_state()
+
+    async def get_streaming_state(self) -> dict:
+        return {
+            **self._streaming,
+            "sunshine_enabled": bool(self.settings.get("sunshine_enabled", True)),
+            "sunshine_video_port": self.sunshine.video_port,
+        }
 
     async def check_update(self) -> dict:
         now = time.monotonic()

@@ -17,6 +17,10 @@ DEFAULTS = {
     "ha_discovery_prefix": "homeassistant",
     "device_name": "SteamOS Device",
     "volume_buttons_enabled": False,
+    # Sunshine/Moonlight streaming detection (watches Sunshine's stream socket).
+    "sunshine_enabled": True,
+    # Sunshine's "port" setting (base port); only change if you changed it in Sunshine.
+    "sunshine_port": 47989,
 }
 
 
